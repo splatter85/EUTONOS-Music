@@ -252,3 +252,11 @@ test('song sources: the optional stamp is validated on ratings, old ratings stay
   assert.ok(report.groups['song ratings when played (from -> to)']!.some(r => r.key === 'love -> unrated' && r.n === 2));
   assert.ok(formatReport(report).includes('Folder: Beats'));
 });
+
+test('an empty stored style list uses all styles in DJ mode and cannot be pinned without choosing one', () => {
+  const unpinned = parseDjSettings({styles: {mode: 'dj', value: []}});
+  assert.deepEqual(resolveDjSettings(unpinned).allowedStyles, STYLE_IDS);
+  assert.throws(() => mergeDjSettings(unpinned, {styles: {mode: 'manual'}}), /at least one style/);
+  assert.deepEqual(unpinned.styles, {mode: 'dj', value: []});
+  assert.deepEqual(resolveDjSettings(mergeDjSettings(unpinned, ids('crossfade'))).allowedStyles, ['crossfade']);
+});

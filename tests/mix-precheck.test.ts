@@ -2,13 +2,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type {AudioAsset} from '../src/pack-types.js';
 import type {DecodedRecording} from '../src/web-audio.js';
-import type {RouteFreePlan} from '../src/mix-transition.js';
+import {planRouteFreeTransition, transitionSignature, type RouteFreePlan} from '../src/mix-transition.js';
 import type {AutomaticMixPlan} from '../src/mix-planner.js';
 import type {MixAnalysis, MixPcm} from '../src/mix-analysis.js';
 import {crossfadeAutomation} from '../src/mix-automation.js';
 import {renderFiniteLoop} from '../src/time-pitch.js';
 import {evaluateTransition, planTransitionSpec, type TransitionSpec, type TransitionEvaluation} from '../web/mix-evaluator.js';
-import {makePrecheckWindow, validatePrecheckEvaluation, precheckLabel, PRECHECK_LIMITS, PRECHECK_PROTOCOL,
+import {makePrecheckWindow, reportFromEvaluation, validatePrecheckEvaluation, precheckLabel, PRECHECK_LIMITS, PRECHECK_PROTOCOL,
   type PrecheckRequest, type PrecheckWindow} from '../web/mix-precheck-data.js';
 import {browserMixPrecheck} from '../web/mix-precheck.js';
 
@@ -256,4 +256,37 @@ test('bounded finite-loop windows carry the actual fourth PCM stream without reb
   assert.equal(collect(window).get('loop')!.channels[0]![1000], Math.fround(0.03));
   const {loopBuffer: _actualLoop, ...missingLoop} = checked;
   assert.throws(() => makePrecheckWindow(missingLoop), /actual prepared PCM/);
+});
+
+test('122 to 110 BPM: every shortest layered entry is refused by the true-peak ceiling', () => {
+  // Original synthetic fixture for the documented refusal class. Neither private recording is needed.
+  const song = (id: string, bpm: number, hz: number) => {
+    const frames = 20 * rate;
+    const channel = Float32Array.from({length: frames}, (_, i) => {
+      const beat = i * bpm / (60 * rate);
+      return 0.98 * (0.95 + 0.05 * Math.cos(2 * Math.PI * beat)) * Math.sin(2 * Math.PI * hz * i / rate);
+    });
+    const base = recording(id, 1, 1).asset;
+    const asset: AudioAsset = {...base, file: {...base.file, frames, channels: 1, sample_rate: rate},
+      timing: {bpm, meter: [4, 4], first_downbeat_frame: 0, bars: Math.floor(frames * bpm / (240 * rate)), phrase_bars: 4}};
+    return {record: {asset, buffer: buffer([channel])}, frames,
+      grid: {source: 'requested' as const, bpm, barFrames: 240 * rate / bpm, downbeats: [0]}};
+  };
+  const from = song('a', 122, 200), to = song('b', 110, 400);
+  const exit = Math.round(4 * from.grid.barFrames);
+  const exclude: string[] = [];
+  for (let i = 0; i < 4; i++) {
+    const plan = planRouteFreeTransition(from, to, exit, rate, {lastRung: true, exclude});
+    assert.ok(plan.kind === 'route-free' && plan.layered?.lastRung);
+    const window = makePrecheckWindow({plan, from: from.record, to: to.record, incoming: to.record,
+      entryFrame: plan.toEntryFrame, fromGain: 1, analysis: {from: null, to: null}});
+    const evaluation = evaluateWindow(window);
+    const ceiling = evaluation.safety?.flags.find(f => f.metric === 'truePeakCeiling');
+    assert.ok(ceiling && ceiling.threshold === -1 && ceiling.value > ceiling.threshold, plan.layered.style);
+    const report = reportFromEvaluation(evaluation, window.job.coverage);
+    assert.equal(report.status, 'fail');
+    assert.match(report.reason, /safety .*truePeakCeiling/);
+    exclude.push(transitionSignature(plan, 4));
+  }
+  assert.equal(planRouteFreeTransition(from, to, exit, rate, {lastRung: true, exclude}).kind, 'unavailable');
 });

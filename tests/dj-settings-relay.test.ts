@@ -279,3 +279,47 @@ test('store: a bad token or refused change is reported and does not mark the set
   const unchanged = mergeDjSettings(defaultDjSettings(), {});
   assert.deepEqual(unchanged, defaultDjSettings());
 });
+
+test('a valid settings file exactly at the byte cap reads, one extra whitespace byte is refused', async t => {
+  const root = await tmp(t), file = new DjSettingsFile(root);
+  const saved = await file.write({waitBars: {mode: 'manual', value: 4}});
+  const path = join(root, 'local', 'dj-settings', 'settings.json');
+  const content = await readFile(path);
+  const atCap = Buffer.concat([content, Buffer.alloc(SETTINGS_FILE_LIMITS.maxFileBytes - content.length, 0x20)]);
+  await writeFile(path, atCap);
+  assert.deepEqual(await file.read(), saved);
+  await writeFile(path, Buffer.concat([atCap, Buffer.from('\n')]));
+  await assert.rejects(file.read(), (e: unknown) => e instanceof DjSettingsFileError && e.code === 'too-large');
+});
+
+for (const [label, localSecond, remoteSecond, dirty] of [
+  ['newer confirmed local copy', 30, 10, false],
+  ['newer relay copy than confirmed cache', 10, 30, false],
+  ['newer pending local copy', 30, 10, true],
+  ['newer relay copy than pending cache', 10, 30, true],
+] as const) {
+  // sync() currently pushes any dirty copy, even when the relay timestamp is newer.
+  const todo = dirty && remoteSecond > localSecond ? 'Reconcile an older pending edit with a newer relay edit' : false;
+  test('updatedAt wins when syncing a ' + label, {todo}, async () => {
+    const storage = new Memory();
+    const cached = new DjSettingsStore({endpoint: null, storage, now: stamp(localSecond)});
+    await cached.update({waitBars: {mode: 'manual', value: 4}});
+    const saved = JSON.parse(storage.getItem(SETTINGS_CACHE_KEY)!);
+    storage.setItem(SETTINGS_CACHE_KEY, JSON.stringify({...saved, dirty}));
+    let remote = {updatedAt: stamp(remoteSecond)().toISOString(), rev: 1,
+      settings: mergeDjSettings(defaultDjSettings(), {waitBars: {mode: 'manual', value: 0}})};
+    const methods: string[] = [];
+    const store = new DjSettingsStore({endpoint: '/api/settings', storage, fetch: async (_url, init) => {
+      methods.push(init?.method ?? 'GET');
+      if (init?.method === 'POST') remote = {updatedAt: stamp(40)().toISOString(), rev: 2,
+        settings: mergeDjSettings(defaultDjSettings(), JSON.parse(String(init.body)))};
+      return new Response(JSON.stringify(remote));
+    }});
+    await store.sync();
+    const localWins = localSecond > remoteSecond;
+    assert.deepEqual(methods, localWins ? ['GET', 'POST'] : ['GET']);
+    assert.equal(store.get().waitBars.value, localWins ? 4 : 0);
+    assert.deepEqual(store.get(), remote.settings);
+    assert.ok(store.isSaved && !store.pending);
+  });
+}

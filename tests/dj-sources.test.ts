@@ -692,3 +692,64 @@ test('relay: Music Studio down gives a message in the view, and ratings of Music
   assert.equal(result.status, 502);
   assert.equal(json(result).error, 'sources-studio-down');
 });
+
+test('a Studio take and its folder copy share one identity and a dislike survives removal of the Studio source', async t => {
+  const takes = [studioTake(1, 'love'), studioTake(2, 'like')];
+  const {sources, root} = await service(t, fakeStudio(takes));
+  const dir = await folderWith(t, {'copy.wav': tone(1), 'another.wav': tone(3)});
+  const added = await sources.addFolder(dir);
+  const folder = added.folders[0]!;
+  const view = await refreshed(sources);
+  assert.equal(view.songs.length, 3);
+  const shared = view.songs.find(s => s.title === 'Take 1')!;
+  assert.equal(shared.source, 'studio-loved');
+  assert.deepEqual(shared.also, [view.sources.find(s => s.id === folder.id)!.label]);
+  assert.equal((await sources.setTicks({'studio-loved': false})).songs.find(s => s.title === 'copy')?.assetId, shared.assetId);
+  await sources.setTicks({'studio-loved': true});
+  const disliked = await sources.rate(shared.assetId, 'dislike');
+  assert.deepEqual(disliked.disliked.map(s => s.assetId), [shared.assetId]);
+  assert.ok(!disliked.songs.some(s => s.assetId === shared.assetId));
+  const reloaded = new DjSources({root, fetch: fakeStudio(takes)});
+  await reloaded.setTicks({'studio-loved': false});
+  const rescanned = await refreshed(reloaded);
+  assert.deepEqual(rescanned.songs.map(s => s.title).sort(), ['Take 2', 'another']);
+  assert.ok(!validatePackManifest(JSON.parse((await reloaded.manifest()).toString())).assets.some(a => a.id === shared.assetId));
+  await assert.rejects(reloaded.readAudio(shared.assetId), (e: unknown) => e instanceof SourcesError && e.code === 'unknown-song');
+});
+
+test('an empty directory and an approved directory replaced by a file leave other sources playable', async t => {
+  const {sources} = await service(t);
+  await sources.setTicks({'studio-loved': false, 'studio-liked': false});
+  const songs = await folderWith(t, {'one.wav': tone(1), 'two.wav': tone(2)});
+  await sources.addFolder(songs);
+  const dir = await folderWith(t, {});
+  await rm(join(dir, 'package.json'));
+  const added = await sources.addFolder(dir);
+  const id = added.folders.find(f => f.path === dir)!.id;
+  const empty = await refreshed(sources);
+  const status = empty.sources.find(s => s.id === id)!;
+  assert.deepEqual([status.available, status.songs, empty.pool.ok], [true, 0, true]);
+  await rm(dir, {recursive: true});
+  await writeFile(dir, 'no longer a directory');
+  const changed = await refreshed(sources);
+  const failed = changed.sources.find(s => s.id === id)!;
+  assert.deepEqual([failed.available, failed.songs, changed.pool.ok], [false, null, true]);
+  assert.match(failed.message, /folder.*skipped/i);
+  assert.deepEqual(changed.songs.map(s => s.title).sort(), ['one', 'two']);
+});
+
+// rebuildPool currently bypasses the local hash rating for Studio takes and re-admits the audio.
+test('a hash disliked in a folder stays out when a Studio source later supplies identical audio',
+  {todo: 'Apply the local dislike across duplicate sources'}, async t => {
+  const {sources} = await service(t, fakeStudio([studioTake(1, 'love')]));
+  await sources.setTicks({'studio-loved': false, 'studio-liked': false});
+  const dir = await folderWith(t, {'one.wav': tone(1), 'two.wav': tone(2), 'three.wav': tone(3)});
+  const added = await sources.addFolder(dir);
+  const id = added.songs.find(s => s.title === 'one')!.assetId;
+  const disliked = await sources.rate(id, 'dislike');
+  assert.ok(!disliked.songs.some(s => s.assetId === id));
+  const withStudio = await sources.setTicks({'studio-loved': true});
+  assert.ok(!withStudio.songs.some(s => s.assetId === id), 'the disliked hash reappeared through the Studio source');
+  assert.deepEqual(withStudio.disliked.map(s => s.assetId), [id]);
+  await assert.rejects(sources.readAudio(id), (e: unknown) => e instanceof SourcesError && e.code === 'unknown-song');
+});

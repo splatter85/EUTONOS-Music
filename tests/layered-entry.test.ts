@@ -167,6 +167,24 @@ test('15% stretch: WSOLA accepts 0.85 to 1.15 and the mapping stays coherent', (
     const out = renderTimePitch({sampleRate: SR, channels: [tone]}, {tempoRatio: ratio});
     assert.ok(Math.abs(out.audio.channels[0]!.length - tone.length / ratio) <= 2, String(ratio));
   }
-  assert.throws(() => renderTimePitch({sampleRate: SR, channels: [tone]}, {tempoRatio: 0.84}));
-  assert.throws(() => renderTimePitch({sampleRate: SR, channels: [tone]}, {tempoRatio: 1.16}));
+  for (const ratio of [0.84, 0.85 - Number.EPSILON, 1.15 + Number.EPSILON, 1.16]) {
+    assert.throws(() => renderTimePitch({sampleRate: SR, channels: [tone]}, {tempoRatio: ratio}), String(ratio));
+  }
+});
+
+test('the last rung exhausts its concrete two-bar signatures before refusing', () => {
+  const frames = 60 * SR;
+  const from = {grid: requestedGrid(122), frames}, to = {grid: requestedGrid(110), frames};
+  const exit = Math.round(8 * from.grid.barFrames);
+  const rejected: string[] = [];
+  for (let i = 0; i < ENTRY_STYLES.length; i++) {
+    const candidate = planRouteFreeTransition(from, to, exit, SR, {lastRung: true, exclude: rejected});
+    assert.ok(candidate.kind === 'route-free' && candidate.layered?.lastRung);
+    assert.equal(candidate.recipe, 'fallback-layered-entry');
+    assert.equal(candidate.bars, 2);
+    const signature = transitionSignature(candidate, 8);
+    assert.ok(!rejected.includes(signature));
+    rejected.push(signature);
+  }
+  assert.equal(planRouteFreeTransition(from, to, exit, SR, {lastRung: true, exclude: rejected}).kind, 'unavailable');
 });
