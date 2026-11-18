@@ -1,6 +1,6 @@
 /**
  * Song dossier, `em.song-dossier.v1`: the compact, persisted result of analysing one song BEFORE it is
- * played. It wraps what the existing whole-song analysis (`mix-analysis-v5` plus `mix-structure@1`)
+ * played. It wraps what the existing whole-song analysis (`mix-analysis-v6` plus `mix-structure@1`)
  * already produces: tempo, beat and bar grid with confidences, key estimate, heuristic sections, cue
  * candidates, quality flags, versions and the time the analysis took. It adds no new analysis.
  *
@@ -13,16 +13,17 @@
  * Validation is strict on write and on read: unknown fields, wrong types, out-of-range numbers and
  * oversized arrays are refused, never silently dropped.
  */
-import {MIX_ANALYSIS_VERSION, type MixAnalysis, type MixPointCandidate} from '../src/mix-analysis.js';
+import {ANALYSIS_EXTENSIONS, drumlessBars, songEdges, type SongEdges} from './mix-analysis-extensions.js';
+import {MIX_ANALYSIS_VERSION, tempoRatioLabel, type MixAnalysis, type MixPointCandidate} from '../src/mix-analysis.js';
 import {MIX_STRUCTURE_VERSION} from './mix-structure.js';
 
 export const SONG_DOSSIER = 'em.song-dossier.v1' as const;
 /** Analysis tag in every key. Any change to the analysers or this wrapper changes it, so old dossiers stop being "current". */
-export const SONG_DOSSIER_ANALYSIS = `song-dossier@1+${MIX_ANALYSIS_VERSION}+${MIX_STRUCTURE_VERSION}`;
+export const SONG_DOSSIER_ANALYSIS = `song-dossier@1+${MIX_ANALYSIS_VERSION}+${MIX_STRUCTURE_VERSION}+${ANALYSIS_EXTENSIONS}`;
 export const SONG_DOSSIER_LIMITS = Object.freeze({
   /** One serialized dossier, in UTF-8 bytes. */
   maxBytes: 96 * 1024,
-  beats: 1024, downbeats: 512, sections: 32, cues: 16, alternatives: 16, flags: 16, limitations: 16, reasons: 4,
+  bars: 256, beats: 1024, downbeats: 512, sections: 32, cues: 16, alternatives: 16, flags: 16, limitations: 16, reasons: 4,
   textChars: 240, reasonChars: 120, maxSeconds: 3600,
 });
 export const DOSSIER_FLAGS = ['tempo-unknown', 'tempo-ambiguous', 'tempo-insufficient-rhythm', 'beat-grid-weak', 'downbeat-weak',
@@ -54,7 +55,20 @@ export interface DossierCue {
   readonly seconds: number; readonly score: number; readonly confidence: number;
   readonly kind: typeof CUE_KINDS[number] | null; readonly reasons: readonly string[];
 }
+export interface DossierBar {
+  readonly startSeconds: number; readonly endSeconds: number;
+  readonly lufs: number | null; readonly lowShare: number | null; readonly kickOnsets: number; readonly drumless: boolean | null;
+}
+export interface DossierExtensions {
+  readonly version: typeof ANALYSIS_EXTENSIONS;
+  /** Count before the record cap. Only the returned intervals have usable bar evidence. */
+  readonly measuredBars: number; readonly bars: readonly DossierBar[];
+  readonly edges: SongEdges;
+  readonly barPhase: {readonly anchorSeconds: number; readonly support: readonly number[]} | null;
+  readonly tempoAlternatives: readonly {readonly bpm: number; readonly ratio: '1:2' | '2:1' | '2:3' | '3:2'; readonly support: number}[];
+}
 export interface SongDossier {
+  readonly analysisExtensions?: DossierExtensions;
   readonly version: typeof SONG_DOSSIER;
   readonly key: DossierKey;
   readonly source: {readonly sampleRate: number; readonly frames: number; readonly channels: 1 | 2; readonly seconds: number};
@@ -128,12 +142,47 @@ function parseSection(value: unknown, where: string): DossierSection {
     energy: unit(o.energy, `${where}.energy`), low: unit(o.low, `${where}.low`), vocal: unit(o.vocal, `${where}.vocal`), confidence: unit(o.confidence, `${where}.confidence`)};
 }
 
+function parseExtensions(value: unknown, duration: number): DossierExtensions {
+  const x = exact(value, ['version', 'measuredBars', 'bars', 'edges', 'barPhase', 'tempoAlternatives'], 'analysisExtensions');
+  if (x.version !== ANALYSIS_EXTENSIONS) fail('analysisExtensions.version');
+  const position = (v: unknown): number => num(v, 'extension position', 0, duration + 0.000001);
+  const bars = list(x.bars, SONG_DOSSIER_LIMITS.bars, 'bars').map((item): DossierBar => {
+    const b = exact(item, ['startSeconds', 'endSeconds', 'lufs', 'lowShare', 'kickOnsets', 'drumless'], 'bar');
+    const startSeconds = position(b.startSeconds), endSeconds = position(b.endSeconds);
+    const kickOnsets = num(b.kickOnsets, 'kickOnsets', 0, 1000);
+    if (startSeconds >= endSeconds || !Number.isInteger(kickOnsets) || (b.drumless !== null && typeof b.drumless !== 'boolean')) fail('bar evidence');
+    return {startSeconds, endSeconds, lufs: nullableNum(b.lufs, 'bar loudness', -4000, 100),
+      lowShare: nullableNum(b.lowShare, 'bar low share', 0, 1), kickOnsets, drumless: b.drumless as boolean | null};
+  });
+  if (bars.some((b, i) => i > 0 && b.startSeconds < bars[i - 1]!.endSeconds)) fail('overlapping or unordered bars');
+  const measuredBars = num(x.measuredBars, 'measuredBars', bars.length, 100_000);
+  if (!Number.isInteger(measuredBars)) fail('measuredBars');
+  const edges = exact(x.edges, ['leadInSilenceSeconds', 'tailSilenceSeconds', 'fadeOutStartSeconds'], 'edges');
+  const edge = (v: unknown) => v === null ? null : position(v);
+  let barPhase: DossierExtensions['barPhase'] = null;
+  if (x.barPhase !== null) {
+    const p = exact(x.barPhase, ['anchorSeconds', 'support'], 'barPhase');
+    const support = list(p.support, 4, 'phase support').map(v => unit(v, 'phase support'));
+    if (support.length !== 4 || Math.abs(support.reduce((sum, v) => sum + v, 0) - 1) > 0.001) fail('phase support');
+    barPhase = {anchorSeconds: position(p.anchorSeconds), support};
+  }
+  const tempoAlternatives = list(x.tempoAlternatives, 4, 'tempo alternatives').map(item => {
+    const a = exact(item, ['bpm', 'ratio', 'support'], 'tempo alternative');
+    return {bpm: num(a.bpm, 'rival BPM', 20, 400), ratio: oneOf(a.ratio, ['1:2', '2:1', '2:3', '3:2'] as const, 'tempo ratio'),
+      support: unit(a.support, 'rival support')};
+  });
+  return {version: ANALYSIS_EXTENSIONS, measuredBars, bars, barPhase, tempoAlternatives,
+    edges: {leadInSilenceSeconds: edge(edges.leadInSilenceSeconds), tailSilenceSeconds: edge(edges.tailSilenceSeconds),
+      fadeOutStartSeconds: edge(edges.fadeOutStartSeconds)}};
+}
+
 /**
  * Strict structure and range checks; returns a fresh, bounded copy. Throws `Invalid song dossier: ...`.
  * A dossier whose serialized form exceeds `maxBytes` is refused.
  */
 export function parseSongDossier(value: unknown): SongDossier {
-  const o = exact(value, ['version', 'key', 'source', 'tempo', 'grid', 'tonal', 'loudness', 'structure', 'sections', 'cues', 'quality', 'cost', 'limitations'], 'dossier');
+  const o = exact(value, ['version', 'key', 'source', 'tempo', 'grid', 'tonal', 'loudness', 'structure', 'sections', 'cues', 'quality', 'cost', 'limitations',
+    ...(isRecord(value) && 'analysisExtensions' in value ? ['analysisExtensions'] : [])], 'dossier');
   if (o.version !== SONG_DOSSIER) fail('version');
   const k = exact(o.key, ['sha256', 'analysis', 'tempoHint', 'downbeatHintSeconds'], 'key');
   if (typeof k.sha256 !== 'string' || !SHA256.test(k.sha256)) fail('key.sha256');
@@ -156,6 +205,7 @@ export function parseSongDossier(value: unknown): SongDossier {
   if (typeof cost.at !== 'string' || !ISO_TIME.test(cost.at) || Number.isNaN(Date.parse(cost.at))) fail('cost.at');
   const flags = list(q.flags, SONG_DOSSIER_LIMITS.flags, 'quality.flags').map((f, i) => oneOf(f, DOSSIER_FLAGS, `quality.flags[${i}]`));
   const result: SongDossier = {
+    ...('analysisExtensions' in o ? {analysisExtensions: parseExtensions(o.analysisExtensions, frames / sampleRate)} : {}),
     version: SONG_DOSSIER,
     key: {sha256: k.sha256 as string, analysis: k.analysis as string, tempoHint: nullableNum(k.tempoHint, 'key.tempoHint', 20, 400),
       downbeatHintSeconds: nullableNum(k.downbeatHintSeconds, 'key.downbeatHintSeconds', 0, SONG_DOSSIER_LIMITS.maxSeconds)},
@@ -240,6 +290,34 @@ function thin<T>(items: readonly T[], max: number): T[] {
   return out;
 }
 
+function dossierExtensions(analysis: MixAnalysis): DossierExtensions {
+  // Independently fitted adjacent windows can overlap by a fraction of a bar. Keep only complete,
+  // non-overlapping observations; never stretch a measurement into a gap or average differing bars.
+  let lastEnd = -1;
+  const measured = (analysis.cueFeatures ?? []).flatMap(bar => {
+    if (!bar.measurement || bar.frame < lastEnd) return [];
+    lastEnd = bar.endFrame;
+    return [{frame: bar.frame, endFrame: bar.endFrame, m: bar.measurement}];
+  });
+  const classification = drumlessBars(measured.map(b => b.m));
+  const seconds = (frame: number): number => round(frame / analysis.sampleRate, 6);
+  const bars = thin(measured.map((b, i): DossierBar => ({startSeconds: seconds(b.frame), endSeconds: seconds(b.endFrame),
+    lufs: b.m.lufs === null ? null : round(b.m.lufs, 3), lowShare: b.m.lowShare === null ? null : round(b.m.lowShare),
+    kickOnsets: b.m.kickOnsets, drumless: classification[i]!})), SONG_DOSSIER_LIMITS.bars);
+  const phase = analysis.structure.phaseEvidence;
+  const tempoAlternatives: DossierExtensions['tempoAlternatives'][number][] = [];
+  for (const candidate of [...analysis.tempo.candidates].sort((a, b) => b.strength - a.strength)) {
+    if (analysis.tempo.bpm === null) break;
+    const ratio = tempoRatioLabel(analysis.tempo.bpm, candidate.bpm);
+    if (!ratio || ratio === '3:4' || ratio === '4:3' || tempoAlternatives.some(a => a.ratio === ratio)) continue;
+    // Grid coverage is the measured fraction of beats supported for this rival, not a probability.
+    tempoAlternatives.push({bpm: round(candidate.bpm, 3), ratio, support: round(clean(candidate.gridCoverage, 0, 1))});
+  }
+  return {version: ANALYSIS_EXTENSIONS, measuredBars: measured.length, bars,
+    edges: songEdges(analysis.energyCurve, analysis.frames, analysis.sampleRate),
+    barPhase: phase ? {anchorSeconds: seconds(phase.anchorFrame), support: phase.support.map(v => round(v))} : null, tempoAlternatives};
+}
+
 export interface BuildContext {
   readonly identity: DossierIdentity;
   readonly channels: 1 | 2;
@@ -281,6 +359,7 @@ export function buildSongDossier(analysis: MixAnalysis, context: BuildContext): 
   if (!song) flags.push('no-structure'); else if (song.partial) flags.push('structure-partial');
   if (coverage < FLAG_LIMITS.coverage) flags.push('partial-coverage');
   const dossier: SongDossier = {
+    analysisExtensions: dossierExtensions(analysis),
     version: SONG_DOSSIER, key: currentKey(context.identity),
     source: {sampleRate: rate, frames: analysis.frames, channels: context.channels, seconds: round(seconds, 3)},
     tempo: {status: t.status, bpm: t.bpm === null ? null : round(clean(t.bpm, 20, 400), 3), confidence: round(clean(t.confidence, 0, 1)), ambiguity: round(clean(t.ambiguity, 0, 1)),

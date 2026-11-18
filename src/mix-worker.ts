@@ -28,7 +28,7 @@ scope.onmessage = (event): void => {
       const result = {from: analyzeMixAudio(event.data.from, event.data.fromOptions ?? {}), to: analyzeMixAudio(event.data.to, event.data.toOptions ?? {})};
       scope.postMessage({protocol: PREPARE_WORKER_PROTOCOL, ok: true, kind: 'analyze', result}, []);
     } else if (event.data.kind === 'analyze-one') {
-      const analysis = analyzeMixAudio(event.data.audio, event.data.options);
+      const analysis = analyzeMixAudio(event.data.audio, event.data.options, event.data.levelAudio ?? event.data.audio);
       const result = {...analysis, level: measureMixLevel(event.data.levelAudio ?? event.data.audio)};
       scope.postMessage({protocol: PREPARE_WORKER_PROTOCOL, ok: true, kind: 'analyze-one', result}, []);
     } else throw new Error('Unsupported prepare job kind.');

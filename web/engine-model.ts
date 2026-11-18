@@ -1,5 +1,5 @@
 /**
- * Transition engine increment 3, part 2: stage-1 model score (engine-model@1).
+ * Transition engine increment 3, part 2: stage-1 model score (engine-model@2).
  *
  * Arithmetic over the two song dossiers only; no audio is read. It uses the design 2.5 terms the dossier
  * (em.song-dossier.v1) actually supports. Section-level values stand in where the design asks for per-bar data,
@@ -11,14 +11,18 @@ import {harmonicCompatibility, type TonalKey} from '../src/mix-planner.js';
 import type {SongDossier} from './song-dossier.js';
 import {exitSection, entrySection, type CandidateSpec} from './engine-candidates.js';
 
-export const ENGINE_MODEL_VERSION = 'engine-model@1' as const;
-/** Design 2.5 terms with no dossier data behind them yet (increment 4 adds per-bar loudness, low band, lead tiers). */
+export const ENGINE_MODEL_VERSION = 'engine-model@2' as const;
+/** Names retained whenever the measurements or the candidate claim needed by a term are absent. */
 export const ABSENT_MODEL_TERMS: readonly string[] = Object.freeze([
-  'energy-per-bar-loudness (dossier has section energy only; section proxy used)',
-  'low-band-lowShare-kickOnsets (dossier has section low share only; section proxy used)',
+  'energy-per-bar-loudness (no measured pair of bar levels)',
+  'low-band-lowShare-kickOnsets (no measured pair of low bands)',
   'lead-presence (dossier has section vocal share only; section proxy used)',
   'harmonic-local-chroma (dossier has the global key only)',
-  'learned-prior (no learner snapshot yet; prior is 0)']);
+  'learned-prior (no learner snapshot yet; prior is 0)',
+  'drum-overlap (needs measured drum classifications and an unaligned overlap)',
+  'song-edges (needs a known position at a measured physical edge)',
+  'bar-phase (needs two measured phase distributions and a beat-lock claim)',
+  'tempo-rivals (needs a measured simple-ratio rival and a beat-lock claim)']);
 export const MODEL_WEIGHTS = Object.freeze({
   structure: 1, energy: 0.6, lowClash: 0.8, leadOverlap: 0.6, harmonic: 0.5, tempoStrain: 1, gridTrust: 0.6, skip: 1, variety: 0.2, family: 1,
 });
@@ -48,7 +52,7 @@ export interface ModelScore {
   readonly prior: number;
   /** Terms not computable for this pair (for example no sections in a dossier). */
   readonly missing: readonly string[];
-  /** Design terms the dossier cannot support at all (always ABSENT_MODEL_TERMS): absent, never invented. */
+  /** Terms unsupported for these two positions. */
   readonly absent: readonly string[];
 }
 export interface ModelContext {
@@ -97,6 +101,52 @@ export function modelScore(c: CandidateSpec, ctx: ModelContext): ModelScore {
     if (echoTail) lead += 0.3 * a.vocal;
     terms.leadOverlapSectionProxy = W.leadOverlap * -lead;
   } else missing.push('section proxies (no sections in at least one dossier)');
+  // Convert the dossier's seconds to the candidate clock; the A contribution ends immediately
+  // before the exit, while the B contribution starts at the chosen entry. Never bridge a gap.
+  const barAt = (dossier: SongDossier, at: number) => dossier.analysisExtensions?.bars.find(b =>
+    Math.round(b.startSeconds * ctx.sampleRate) <= at && at < Math.round(b.endSeconds * ctx.sampleRate));
+  const fromBar = barAt(ctx.from, c.exit.frame - 1);
+  const toBar = c.entry.frame === null ? undefined : barAt(ctx.to, c.entry.frame);
+  const absent = [...ABSENT_MODEL_TERMS];
+  if (fromBar && toBar) {
+    if (fromBar.lufs !== null && toBar.lufs !== null) {
+      // Saturate at 12 LU; light, additive support alongside the original section proxy.
+      terms.barLoudness = -0.2 * Math.min(1, Math.abs(fromBar.lufs - toBar.lufs) / 12);
+      absent.splice(absent.indexOf(ABSENT_MODEL_TERMS[0]!), 1);
+    }
+    if (fromBar.lowShare !== null && toBar.lowShare !== null) {
+      const kicks = Math.min(1, Math.min(fromBar.kickOnsets, toBar.kickOnsets) / 4);
+      terms.barLowClash = -0.25 * fromBar.lowShare * toBar.lowShare * (0.75 + 0.25 * kicks) * overlap * (LOW_SHARE[group] ?? 0.5);
+      absent.splice(absent.indexOf(ABSENT_MODEL_TERMS[1]!), 1);
+    }
+  }
+  if (!c.beatLock && overlap > 0 && typeof fromBar?.drumless === 'boolean' && typeof toBar?.drumless === 'boolean') {
+    terms.barDrumOverlap = !fromBar.drumless && !toBar.drumless ? -0.1 * overlap : 0;
+    absent.splice(absent.indexOf(ABSENT_MODEL_TERMS[5]!), 1);
+  }
+  const ea = ctx.from.analysisExtensions, eb = ctx.to.analysisExtensions;
+  const tail = ea?.edges.tailSilenceSeconds, fade = ea?.edges.fadeOutStartSeconds, lead = eb?.edges.leadInSilenceSeconds;
+  if (tail != null || fade != null || c.entry.frame !== null && lead != null) {
+    const exitSeconds = c.exit.frame / ctx.sampleRate;
+    const beyondSound = tail != null && tail > 0 && exitSeconds > ctx.from.source.frames / ctx.from.source.sampleRate - tail;
+    const inLead = c.entry.frame !== null && lead != null && c.entry.frame / ctx.sampleRate < lead;
+    terms.songEdges = (beyondSound ? -0.15 : fade != null && exitSeconds > fade ? -0.05 * overlap : 0) + (inLead ? -0.15 : 0);
+    absent.splice(absent.indexOf(ABSENT_MODEL_TERMS[6]!), 1);
+  }
+  if (c.beatLock && ea?.barPhase && eb?.barPhase) {
+    // The gap between the strongest two hypotheses measures ambiguity independently of phase numbering.
+    const contrast = (support: readonly number[]) => {
+      const [first, second] = [...support].sort((x, y) => y - x);
+      return first! - second!;
+    };
+    terms.barPhaseAmbiguity = -0.1 * (1 - Math.min(contrast(ea.barPhase.support), contrast(eb.barPhase.support)));
+    absent.splice(absent.indexOf(ABSENT_MODEL_TERMS[7]!), 1);
+  }
+  if (c.beatLock && ea && eb && (ea.tempoAlternatives.length || eb.tempoAlternatives.length)) {
+    const support = Math.max(...ea.tempoAlternatives.map(a => a.support), ...eb.tempoAlternatives.map(a => a.support));
+    terms.tempoRivalAmbiguity = -0.1 * support;
+    absent.splice(absent.indexOf(ABSENT_MODEL_TERMS[8]!), 1);
+  }
   // Harmonic fit from the global keys only, weighted by how much harmony the overlap sustains.
   const ka = dossierKey(ctx.from), kb = dossierKey(ctx.to);
   if (ka && kb) terms.harmonicGlobalKey = W.harmonic * (harmonicCompatibility(ka, kb).score - 0.6) * overlap * (SUSTAIN[group] ?? 0.5);
@@ -115,5 +165,5 @@ export function modelScore(c: CandidateSpec, ctx: ModelContext): ModelScore {
   terms.family = W.family * ((FAMILY_BASE[family] ?? 0.2) + (bars >= 2 ? 0.05 * Math.log2(bars) : 0) - (c.lastRung ? 0.3 : 0));
   for (const k of Object.keys(terms)) terms[k] = round(terms[k]!);
   const score = round(Object.values(terms).reduce((x, y) => x + y, 0));
-  return {score, terms, prior: 0, missing, absent: ABSENT_MODEL_TERMS};
+  return {score, terms, prior: 0, missing, absent};
 }

@@ -11,7 +11,7 @@ test('a dossier wraps the existing analysis: tempo, grid, key, sections, cues, q
   const d = sampleDossier(1), a = sampleAnalysis();
   assert.equal(d.version, SONG_DOSSIER);
   assert.equal(d.key.analysis, SONG_DOSSIER_ANALYSIS);
-  assert.match(SONG_DOSSIER_ANALYSIS, /mix-analysis-v5\+mix-structure@1$/);
+  assert.match(SONG_DOSSIER_ANALYSIS, /mix-analysis-v6\+mix-structure@1\+mix-bars@1$/);
   assert.equal(d.tempo.bpm === null ? null : Math.round(d.tempo.bpm), a.tempo.bpm === null ? null : Math.round(a.tempo.bpm));
   assert.equal(d.source.sampleRate, 16000);
   assert.ok(Math.abs(d.source.seconds - a.frames / 16000) < 0.001);
@@ -28,7 +28,7 @@ test('a dossier wraps the existing analysis: tempo, grid, key, sections, cues, q
 test('a dossier holds numbers and hashes only: no path, title, audio or personal text', () => {
   const text = JSON.stringify(sampleDossier(2));
   assert.ok(!/[A-Za-z]:\\|\/Users\/|\.wav|\.mp3|file:/i.test(text), 'no path or file name');
-  assert.deepEqual(Object.keys(sampleDossier(2)).sort(), ['cost', 'cues', 'grid', 'key', 'limitations', 'loudness', 'quality', 'sections', 'source', 'structure', 'tempo', 'tonal', 'version']);
+  assert.deepEqual(Object.keys(sampleDossier(2)).sort(), ['analysisExtensions', 'cost', 'cues', 'grid', 'key', 'limitations', 'loudness', 'quality', 'sections', 'source', 'structure', 'tempo', 'tonal', 'version']);
 });
 
 test('validation refuses unknown fields, wrong types, bad ranges, long lists, control characters and disorder', () => {

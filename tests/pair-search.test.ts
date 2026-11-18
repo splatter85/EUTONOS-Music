@@ -17,7 +17,8 @@ import type {CandidateSpec} from '../web/engine-candidates.js';
 import {CANDIDATE_LIMITS} from '../web/engine-candidates.js';
 import {DecisionJournal, isEngineRecord, PAIR_SEARCH_MODES} from '../web/engine-journal.js';
 import {pickChecked, pickModelled} from '../web/engine-ladder.js';
-import {ABSENT_MODEL_TERMS, type ModelScore} from '../web/engine-model.js';
+import {sampleDossier} from './helpers/dossier-fixtures.js';
+import {ABSENT_MODEL_TERMS, modelScore, type ModelScore} from '../web/engine-model.js';
 import {buildTable, PAIR_SEARCH_LIMITS, PairSearch, type CheckOutcome, type ScoredCandidate} from '../web/engine-search.js';
 import {PRECHECK_PROTOCOL, type PrecheckReport, type PrecheckRuntime} from '../web/mix-precheck-data.js';
 import {validateTransitionPlanRecord} from '../web/transition-policy.js';
@@ -32,6 +33,40 @@ function spec(bar: number, kind: CandidateSpec['kind'] = 'route-free', recipe = 
     entry: {bar: 0, frame: 0, section: 0, sectionStart: true, skipCost: 0}, overlapBars: 4, lastRung: false,
     tempo: {strategy: 'native', stretch: 0}, beatLock: false} as unknown as CandidateSpec;
 }
+test('stage 1 preserves legacy scores and applies only measured evidence at each candidate position', () => {
+  const {analysisExtensions: extensions, ...legacy} = sampleDossier(2);
+  const plain = {...legacy, sections: [], tonal: {...legacy.tonal, key: null},
+    grid: {...legacy.grid, downbeatConfidence: 0.5}};
+  const c = spec(2, 'route-free', 'fallback-crossfade');
+  const candidate = {...c, exit: {...c.exit, cue: null}};
+  const context = {from: plain, to: plain, sampleRate: 1000, fromBarFrames: 1000, toBarFrames: 1000};
+  const old = modelScore(candidate, context);
+  assert.equal(old.score, 1);
+  assert.deepEqual(old.absent, ABSENT_MODEL_TERMS);
+  const bars = [{startSeconds: 0, endSeconds: 1, lufs: -12, lowShare: 0.5, kickOnsets: 4, drumless: false},
+    {startSeconds: 1, endSeconds: 2, lufs: -24, lowShare: 0.8, kickOnsets: 4, drumless: false},
+    {startSeconds: 2, endSeconds: 3, lufs: -12, lowShare: 0.1, kickOnsets: 0, drumless: true}];
+  const d = {...plain, analysisExtensions: {...extensions!, bars, measuredBars: 3,
+    edges: {leadInSilenceSeconds: 0.25, fadeOutStartSeconds: null, tailSilenceSeconds: 0},
+    barPhase: {anchorSeconds: 0, support: [0.5, 0, 0.5, 0]}, tempoAlternatives: [{bpm: 60, ratio: '2:1' as const, support: 0.8}]}};
+  const both = {...context, from: d, to: d};
+  const measured = modelScore(candidate, both);
+  assert.equal(measured.terms.barLoudness, -0.2);
+  assert.equal(measured.terms.barLowClash, -0.05);
+  assert.equal(measured.terms.barDrumOverlap, -0.05);
+  assert.equal(measured.terms.songEdges, -0.15);
+  assert.equal(measured.score, 0.55);
+  assert.deepEqual(measured.absent.filter(x => /lead-presence|local-chroma|learned-prior/.test(x)), ABSENT_MODEL_TERMS.slice(2, 5));
+  const beatLocked = modelScore({...candidate, beatLock: true}, both);
+  assert.equal(beatLocked.terms.barPhaseAmbiguity, -0.1);
+  assert.equal(beatLocked.terms.tempoRivalAmbiguity, -0.08);
+  for (const frame of [null, 3999]) {
+    const unknown = modelScore({...candidate, entry: {...candidate.entry, frame}}, both);
+    assert.equal(unknown.terms.barLoudness, undefined);
+    assert.ok(unknown.absent.includes(ABSENT_MODEL_TERMS[0]!));
+  }
+});
+
 const model = (score: number): ModelScore => ({score, terms: {}, prior: 0, missing: [], absent: ABSENT_MODEL_TERMS} as unknown as ModelScore);
 const pair = {fromId: 'a', toId: 'b', fromSha256: 'x', toSha256: 'y', versions: {}};
 const instant = async (): Promise<void> => undefined;

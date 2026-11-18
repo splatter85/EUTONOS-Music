@@ -1,3 +1,4 @@
+import {measureBarWindow, phaseEvidence, type BarMeasurement, type PhaseEvidence} from '../web/mix-analysis-extensions.js';
 import {measureLoudness} from './audio-analysis.js';
 
 /**
@@ -10,7 +11,7 @@ export interface MixPcm {
   readonly channels: readonly (Float32Array | Float64Array)[];
 }
 import type {SongStructure} from '../web/mix-structure.js';
-export const MIX_ANALYSIS_VERSION = 'mix-analysis-v5' as const;
+export const MIX_ANALYSIS_VERSION = 'mix-analysis-v6' as const;
 export const MIX_ANALYSIS_LIMITS = Object.freeze({
   minSampleRate: 8000, maxSampleRate: 192000, maxSeconds: 180,
   maxChannelSamples: 16_777_216, minBpm: 60, maxBpm: 180,
@@ -122,6 +123,7 @@ export interface VocalSpan {
   readonly endFrame: number;
 }
 export interface CueBarFeatures {
+  readonly measurement?: BarMeasurement;
   readonly frame: number;
   readonly endFrame: number;
   readonly lowOnsets: number;
@@ -177,6 +179,8 @@ export interface MixPointCandidate {
   readonly reasons: readonly string[];
 }
 export interface EnergyPoint {
+  /** Original-channel RMS; absent outside the bounded stereo/mono measurement window. */
+  readonly nativeRms?: number;
   readonly startFrame: number;
   readonly endFrame: number;
   readonly rms: number;
@@ -200,6 +204,7 @@ export interface MixAnalysis {
   /** Part B: whole-song tempo map (merged analyses only). */
   readonly songTempo?: SongTempoSummary;
   readonly structure: {
+    readonly phaseEvidence?: PhaseEvidence;
     readonly meter: readonly [4, 4];
     readonly assumed: true;
     readonly downbeatFrames: readonly number[];
@@ -696,7 +701,7 @@ function estimateKey(input: MixPcm, frames: number): KeyEstimate {
 }
 
 /** Analyze PCM only. An optional requested BPM remains weak evidence, never a reviewed cue. */
-export function analyzeMixAudio(input: MixPcm, options: MixAnalysisOptions = {}): MixAnalysis {
+export function analyzeMixAudio(input: MixPcm, options: MixAnalysisOptions = {}, nativeWindow?: MixPcm): MixAnalysis {
   if (options.generationBpm !== undefined && (!Number.isFinite(options.generationBpm) ||
       options.generationBpm <= 0)) {
     throw new Error('Mix analysis requires a finite positive generation BPM hint.');
@@ -856,12 +861,19 @@ export function analyzeMixAudio(input: MixPcm, options: MixAnalysisOptions = {})
       highFlux: high / count, rms: Math.sqrt(power / count), harmonicEnergy: harmonic / count,
       chroma: localChroma.map(x => total ? x / total : 0)});
   }
+  // Only the single-song worker supplies the bounded, original-channel copy. Legacy and pair
+  // runtimes may supply a downmix; they never acquire native measurements by inference.
+  if (nativeWindow && (nativeWindow.sampleRate !== input.sampleRate || validate(nativeWindow) > frames)) {
+    throw new Error('Native measurement window differs from the tempo analysis window.');
+  }
+  const measured = nativeWindow ? measureBarWindow(nativeWindow, cueFeatures, energyCurve) : null;
+  const phase = phaseEvidence(beats, phases);
   const analysis: MixAnalysis = {version: MIX_ANALYSIS_VERSION, sampleRate: input.sampleRate, frames, tempo: estimate.tempo,
     level: measureMixLevel(input), nativePeak: nativeSamplePeak(input),
     beatGrid: {frames: beats, confidence: beatConfidence, maxFitErrorSeconds: estimate.fitError},
-    structure: {meter: [4, 4], assumed: true, downbeatFrames, downbeatConfidence, downbeatSource, phraseFrames,
+    structure: {...(phase ? {phaseEvidence: phase} : {}), meter: [4, 4], assumed: true, downbeatFrames, downbeatConfidence, downbeatSource, phraseFrames,
       phraseConfidence, phraseBars: 4},
-    key: estimateKey(input, frames), energyCurve, cueFeatures, vocalSpans: vocalSpans.map(span => ({...span})),
+    key: estimateKey(input, frames), energyCurve: measured?.energy ?? energyCurve, cueFeatures: measured?.bars ?? cueFeatures, vocalSpans: vocalSpans.map(span => ({...span})),
     mixIn: rank('in'), mixOut: rank('out'),
     limitations: [
       'Constant-tempo 60–180 BPM only; octave rivals remain hypotheses even when one ranks first.',

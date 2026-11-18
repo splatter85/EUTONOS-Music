@@ -31,7 +31,7 @@ export function validateSongAnalysis(analysis: MixAnalysis, frames: number, samp
     analysis.structure.assumed !== true || analysis.structure.meter?.[0] !== 4 || analysis.structure.meter?.[1] !== 4 ||
     !chroma(analysis.key.chroma) || !Array.isArray(analysis.energyCurve) ||
     !analysis.energyCurve.every(e => interval(e.startFrame, e.endFrame) && Number.isFinite(e.rms) && e.rms >= 0 &&
-      Number.isFinite(e.lowRms) && e.lowRms >= 0 && (e.dbfs === null || Number.isFinite(e.dbfs))) ||
+      Number.isFinite(e.lowRms) && e.lowRms >= 0 && (e.nativeRms === undefined || Number.isFinite(e.nativeRms) && e.nativeRms >= 0 && e.nativeRms <= 16) && (e.dbfs === null || Number.isFinite(e.dbfs))) ||
     ![analysis.mixIn, analysis.mixOut].every(cues => Array.isArray(cues) && cues.every(c => frame(c.frame) &&
       Number.isFinite(c.seconds) && Math.abs(c.seconds - c.frame / sampleRate) <= 1 / sampleRate && unit(c.score) && unit(c.confidence) &&
       (!c.evidence || interval(c.frame, c.evidence.windowEndFrame) && chroma(c.evidence.chroma) &&
@@ -39,8 +39,16 @@ export function validateSongAnalysis(analysis: MixAnalysis, frames: number, samp
         [c.evidence.boundary, c.evidence.period, c.evidence.salience, c.evidence.interference].every(unit)))) ||
     !(analysis.vocalSpans ?? []).every(s => interval(s.startFrame, s.endFrame)) ||
     !(analysis.cueFeatures ?? []).every(c => interval(c.frame, c.endFrame) && chroma(c.chroma) &&
+      (c.measurement === undefined || (c.measurement.lufs === null || Number.isFinite(c.measurement.lufs)) &&
+        (c.measurement.lowShare === null || unit(c.measurement.lowShare)) &&
+        [c.measurement.attacks, c.measurement.kickOnsets].every(n => Number.isSafeInteger(n) && n >= 0 && n <= c.endFrame - c.frame)) &&
       [c.lowOnsets, c.midFlux, c.highFlux, c.rms, c.harmonicEnergy].every(n => Number.isFinite(n) && n >= 0))) {
     throw new Error('Mix worker returned invalid song analysis coordinates or evidence.');
+  }
+  const phase = analysis.structure.phaseEvidence;
+  if (phase && (!frame(phase.anchorFrame) || phase.support.length !== 4 || !phase.support.every(unit) ||
+      Math.abs(phase.support.reduce((x, y) => x + y, 0) - 1) > 1e-6)) {
+    throw new Error('Mix worker returned invalid bar phase evidence.');
   }
   const level = analysis.level;
   if (level && (level.version !== MIX_LEVEL_VERSION || level.sampleRate !== sampleRate || level.startFrame !== 0 ||

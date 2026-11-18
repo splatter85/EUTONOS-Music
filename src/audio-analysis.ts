@@ -77,7 +77,7 @@ const amplitudeDb = (value: number): number | null => value > 0 ? 20 * Math.log1
 const energyLufs = (energy: number) => energy > 0 ? -0.691 + 10 * Math.log10(energy) : -Infinity;
 type Coefficients = readonly [number, number, number, number, number];
 
-class Biquad {
+export class Biquad {
   private s1 = 0;
   private s2 = 0;
   constructor(private readonly c: Coefficients) {}
@@ -91,7 +91,7 @@ class Biquad {
 }
 
 /** BS.1770 shelf + RLB; rate parameterization independently checked against libebur128. */
-function kFilters(rate: number): readonly [Coefficients, Coefficients] {
+export function kFilters(rate: number): readonly [Coefficients, Coefficients] {
   const k = Math.tan(Math.PI * 1681.974450955533 / rate), q = 0.7071752369554196;
   const vh = 10 ** (3.999843853973347 / 20), vb = vh ** 0.4996667741545416;
   const d = 1 + k / q + k * k;
