@@ -1,4 +1,5 @@
 /** Offline construction of original, fixed S01 test material; not a music performer. */
+import {generateReplayFixtures} from './transitions-replay-fixtures.js';
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
@@ -171,13 +172,15 @@ export function generateFixtures(): GeneratedFixtures {
 
 async function main(args: readonly string[]): Promise<void> {
   const check = args.includes('--check');
-  const positional = args.filter(arg => arg !== '--check');
+  const replay = args.includes('--transition-replay');
+  const positional = args.filter(arg => arg !== '--check' && arg !== '--transition-replay');
+  if (replay && positional.length !== 1) throw new Error('--transition-replay requires an output directory.');
   if (positional.length > 1 || positional.some(arg => arg.startsWith('-')) || args.filter(arg => arg === '--check').length > 1) {
-    throw new Error('Usage: node dist/scripts/generate-fixtures.js [--check] [output-directory]');
+    throw new Error('Usage: node dist/scripts/generate-fixtures.js [--check] [--transition-replay] [output-directory]');
   }
   const directory = positional[0] === undefined
     ? fileURLToPath(new URL('../../fixtures/s01/', import.meta.url)) : resolve(positional[0]);
-  const { files } = generateFixtures();
+  const { files } = replay ? generateReplayFixtures() : generateFixtures();
   for (const [relative, expected] of files) {
     const path = resolve(directory, relative);
     if (check) {
@@ -188,6 +191,7 @@ async function main(args: readonly string[]): Promise<void> {
       await writeFile(path, expected);
     }
   }
+  if (replay) { console.log(`${check ? 'Verified' : 'Generated'} ${files.size} synthetic replay fixture files.`); return; }
   process.stdout.write(`${check ? 'Verified' : 'Generated'} ${files.size} deterministic fixture files (generator v${FIXTURE_GENERATOR_VERSION}, seed 0x${FIXTURE_SEED.toString(16)}).\n`);
 }
 

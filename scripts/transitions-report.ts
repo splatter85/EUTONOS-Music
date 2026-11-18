@@ -10,6 +10,8 @@ import {fileURLToPath} from 'node:url';
 import {FEEDBACK_RATINGS, FEEDBACK_TAG_LABELS, POSITIVE_TAGS, type FeedbackRating, type FeedbackTag} from '../web/feedback-vocabulary.js';
 import {latestPerPlan, type TransitionFeedback} from '../web/transition-feedback.js';
 import {describeSnapshot, summarizeSnapshot} from '../web/dj-settings.js';
+import {readReplayJournal, type ReplayEntry, type InvalidRow} from './transitions-replay-journal.js';
+import type {TransitionPlanRecord} from '../web/transition-policy.js';
 import {defaultFeedbackRoot, FeedbackFile} from './transition-feedback-file.js';
 
 export const REPORT_VERSION = 'em.transition-report.v1' as const;
@@ -36,6 +38,8 @@ export interface TransitionReport {
   readonly version: typeof REPORT_VERSION;
   readonly source: {readonly lines: number; readonly skippedLines: number; readonly ratingsEntries: number};
   readonly ratedPlans: number;
+  /** Distinct plans are the exposure unit: historical feedback identifies a plan, not a playback occurrence. */
+  readonly armRatingRates: readonly {arm: string; handovers: number; distinctPlans: number; ratedPlans: number; rate: number}[] | null;
   readonly replacedRatings: number;
   readonly enoughData: boolean;
   readonly verdict: string;
@@ -67,6 +71,8 @@ function gapBucket(gapFraction: number): string { return `${(gapFraction * 100).
 
 const DIMENSIONS: readonly {readonly name: string; readonly of: (e: TransitionFeedback) => string}[] = [
   {name: 'recipe', of: e => e.plan.recipe},
+  {name: 'ladder rung', of: e => e.plan.engine?.rung ?? 'not recorded'},
+  {name: 'confidence (engine badge)', of: e => e.plan.engine?.badge ?? 'not recorded'},
   {name: 'tempo-gap band', of: e => e.plan.tempo.band},
   {name: 'choreography', of: e => e.plan.choreography?.name ?? 'none (recipe uses its own automation)'},
   {name: 'overlap bars', of: e => e.plan.overlapBars === null ? 'none' : `${e.plan.overlapBars} bars`},
@@ -111,8 +117,32 @@ function summarize(e: TransitionFeedback): PlanSummary {
     fallbackAfterFailedChecks: e.measured?.fallbackAfterFailedChecks ?? null, tags: [...e.tags], note: e.note};
 }
 
+/** Per-arm denominator comes only from completed handovers in the supplied journal.
+ * A plan may recur. One latest rating cannot identify which individual playback it rated. */
+function armRates(entries: readonly TransitionFeedback[], journal?: readonly (ReplayEntry | InvalidRow)[]): TransitionReport['armRatingRates'] {
+  if (!journal || journal.some(r => 'error' in r)) return null;
+  const played = journal.filter((r): r is ReplayEntry => 'plan' in r && r.handover);
+  if (!played.length) return null;
+  const rated = new Set(entries.map(e => e.planId));
+  const arms = new Map<string, {handovers: number; plans: Set<string>}>();
+  for (const {plan} of played) {
+    const arm = playedArm(plan);
+    const group = arms.get(arm) ?? {handovers: 0, plans: new Set<string>()};
+    group.handovers++;
+    group.plans.add(plan.id);
+    arms.set(arm, group);
+  }
+  return [...arms].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([arm, group]) => {
+    const ratedPlans = [...group.plans].filter(id => rated.has(id)).length;
+    return {arm, handovers: group.handovers, distinctPlans: group.plans.size, ratedPlans, rate: ratedPlans / group.plans.size};
+  });
+}
+function playedArm(plan: TransitionPlanRecord): string {
+  return plan.entryStyle?.source === 'layered-entry@1' ? plan.recipe + '/' + plan.entryStyle.style : plan.recipe;
+}
+
 /** `all` is every stored line (re-ratings included); only the latest rating per plan is analysed. */
-export function buildReport(all: readonly TransitionFeedback[], source: {lines: number; skipped: number}): TransitionReport {
+export function buildReport(all: readonly TransitionFeedback[], source: {lines: number; skipped: number}, journal?: readonly (ReplayEntry | InvalidRow)[]): TransitionReport {
   const entries = latestPerPlan(all);
   const byRating = zero();
   for (const e of entries) byRating[e.rating]++;
@@ -142,7 +172,7 @@ export function buildReport(all: readonly TransitionFeedback[], source: {lines: 
     : enoughData ? `${entries.length} rated plans. Differences between groups are descriptive; groups under ${MIN_GROUP} plans are marked too small, and no significance is computed.`
       : `Too few ratings (${entries.length} rated plans; at least ${MIN_TOTAL} are needed before even a rough pattern is worth reading). Treat everything below as individual anecdotes, not as findings.`;
   return {version: REPORT_VERSION, source: {lines: source.lines, skippedLines: source.skipped, ratingsEntries: all.length}, ratedPlans: entries.length,
-    replacedRatings: all.length - entries.length, enoughData, verdict, byRating, groups, settingsLegend, negativeTagsByRecipe,
+    armRatingRates: source.skipped ? null : armRates(entries, journal), replacedRatings: all.length - entries.length, enoughData, verdict, byRating, groups, settingsLegend, negativeTagsByRecipe,
     best: best.map(summarize), worst: worst.map(summarize),
     notes: ['Counts only. No significance test is run and nothing here changes the planner (learning is a later slice).',
       'Groups overlap: the recipe, tempo band and choreography are chosen together, so a difference may belong to a different dimension than the one it appears under.',
@@ -153,6 +183,11 @@ export function buildReport(all: readonly TransitionFeedback[], source: {lines: 
 export function formatReport(report: TransitionReport): string {
   const lines: string[] = [];
   lines.push('EUTONOS Music transition ratings report', `${report.ratedPlans} rated plans from ${report.source.ratingsEntries} stored ratings (${report.replacedRatings} replaced by a later rating of the same plan; ${report.source.skippedLines} unreadable line(s) skipped)`, '', report.verdict, '');
+  if (report.armRatingRates) {
+    lines.push('Per-arm rating rate (latest rated plans / distinct completed plans in supplied journal):');
+    for (const r of report.armRatingRates) lines.push(`  ${r.arm}: ${r.ratedPlans}/${r.distinctPlans} (${percent(r.rate)}), ${r.handovers} handover(s)`);
+  } else lines.push('Per-arm rating rate unavailable: complete feedback and a readable journal of completed handovers are required.');
+  lines.push('');
   if (report.ratedPlans === 0) return lines.join('\n') + '\n';
   const b = report.byRating;
   lines.push(`Ratings: love ${b.love} | like ${b.like} | ok ${b.ok} | dislike ${b.dislike}`, '');
@@ -183,15 +218,16 @@ export function formatReport(report: TransitionReport): string {
 }
 
 async function run(args: readonly string[]): Promise<number> {
-  let root = defaultFeedbackRoot, write = true;
+  let root = defaultFeedbackRoot, write = true, journal: string | undefined;
   for (let i = 0; i < args.length; i++) {
     if (args[i] === '--root' && args[i + 1]) root = resolve(args[++i]!);
+    else if (args[i] === '--journal' && args[i + 1]) journal = resolve(args[++i]!);
     else if (args[i] === '--no-write') write = false;
-    else { console.error('Usage: node dist/scripts/transitions-report.js [--root DIR] [--no-write]'); return 1; }
+    else { console.error('Usage: node dist/scripts/transitions-report.js [--root DIR] [--journal FILE] [--no-write]'); return 1; }
   }
   const file = new FeedbackFile(root);
   const stored = await file.readAll();
-  const report = buildReport(stored.entries, {lines: stored.lines, skipped: stored.skipped});
+  const report = buildReport(stored.entries, {lines: stored.lines, skipped: stored.skipped}, journal ? await readReplayJournal(journal) : undefined);
   process.stdout.write(formatReport(report));
   if (write) {
     const target = join(file.directory, 'report.json');

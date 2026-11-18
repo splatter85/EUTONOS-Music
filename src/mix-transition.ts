@@ -848,6 +848,8 @@ export interface SetTransitionInput {
   readonly candidate?: SetCandidateInput;
 }
 export interface SetCandidateInput {
+  /** Offline replay pins the exact native exit cue and recorded recipe parameters. Search leaves this absent. */
+  readonly replayExitFrame?: number;
   readonly recipe: string; readonly exitBar: number;
   readonly entryFrame?: number | null; readonly bars?: number | null; readonly lastRung?: boolean;
 }
@@ -1276,6 +1278,9 @@ function candidateChoice(input: SetTransitionInput, c: SetCandidateInput, fromGr
   fromStructure: SongStructure | null, toStructure: SongStructure | null, notes: string[]): SetTransitionChoice {
   const {from, to, sampleRate, earliestFrame} = input;
   if (!Number.isSafeInteger(c.exitBar) || c.exitBar < 0) return {kind: 'unavailable', reason: 'Invalid candidate exit bar.', notes};
+  const replay = c.replayExitFrame !== undefined;
+  if (replay && (!Number.isSafeInteger(c.replayExitFrame) || c.replayExitFrame! < 0 || c.replayExitFrame! >= from.frames))
+    return {kind: 'unavailable', reason: 'Invalid recorded exit frame.', notes};
   const frame = downbeatAt(fromGrid, c.exitBar);
   const owner = input.options?.recipe && input.options.recipe !== 'auto' ? input.options.recipe : null;
   const beatConfident = !!from.analysis && !!to.analysis && fromGrid.source === 'measured' && toGrid.source === 'measured' &&
@@ -1289,10 +1294,11 @@ function candidateChoice(input: SetTransitionInput, c: SetCandidateInput, fromGr
   if (!c.recipe.startsWith('fallback-')) {
     if (!from.analysis || !to.analysis) return unavailable('An analyzed candidate needs both analyses.');
     if (!beatConfident && (RHYTHM_RECIPES as readonly string[]).includes(c.recipe)) return unavailable('A beat-matched candidate needs trusted grids on both songs.');
-    if (!(policy.recipes as readonly string[]).includes(c.recipe)) return unavailable(`${c.recipe} is not in the tempo-gap policy for this pair.`);
+    if (!(replay && owner === c.recipe) && !(policy.recipes as readonly string[]).includes(c.recipe)) return unavailable(`${c.recipe} is not in the tempo-gap policy for this pair.`);
     const tol = Math.round(fromGrid.barFrames / 8);
     const structural = fromStructure ? structuralCues(from.analysis, fromStructure, false, s => Math.abs(frame - s.endFrame) <= tol) : [];
-    const scoped: MixAnalysis = {...from.analysis, mixOut: [...from.analysis.mixOut, ...structural].filter(x => Math.abs(x.frame - frame) <= tol)};
+    const scoped: MixAnalysis = {...from.analysis, mixOut: [...from.analysis.mixOut, ...structural].filter(x =>
+      Math.abs(x.frame - frame) <= tol && (!replay || x.frame === c.replayExitFrame))};
     if (!scoped.mixOut.length) return unavailable('No analyzed A cue on that bar.');
     const toPlan: MixAnalysis = toStructure ? {...to.analysis, mixIn: [...to.analysis.mixIn, ...structuralCues(to.analysis, toStructure, true)]} : to.analysis;
     const stretched = SET_STRETCHED.includes(c.recipe);
@@ -1306,7 +1312,7 @@ function candidateChoice(input: SetTransitionInput, c: SetCandidateInput, fromGr
     const plan = planAutomaticMix(scoped, toPlan, {...input.options, ...(fromStructure || toStructure ? {structure: {from: fromStructure, to: toStructure}} : {}),
       recipe: c.recipe as NonNullable<MixPlannerOptions['recipe']>, minimumFromFrame: earliestFrame, returnToOriginalTempo: stretched, harmonicMode: 'limited',
       ...(usesChoreo ? {choreography: choreo} : {}),
-      ...(c.recipe === 'meet-in-middle' ? {meetBpm: meetTempo(fromGrid.bpm, toGrid.bpm, 0.5), tempoReturn: {bars: policy.perDeckChange > 0.05 ? 8 : 4, curve: 'smoothstep' as const}} :
+      ...(c.recipe === 'meet-in-middle' ? {meetBpm: (replay ? input.options?.meetBpm : undefined) ?? meetTempo(fromGrid.bpm, toGrid.bpm, 0.5), tempoReturn: {bars: policy.perDeckChange > 0.05 ? 8 : 4, curve: 'smoothstep' as const}} :
         dual ? {tempoReturn: {bars: Math.abs(dual.toRatio - 1) > 0.05 ? 8 : 4, curve: 'smoothstep' as const}} :
         stretched && policy.band === 'stretched' ? {tempoReturn: {bars: 4, curve: 'smoothstep' as const}} : {}),
       ...(c.recipe === 'echo-out' ? {echoHeuristic: true} : {})});
