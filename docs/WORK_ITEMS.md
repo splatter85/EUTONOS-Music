@@ -13,6 +13,54 @@ Native EUTONOS board for the EMF campaign, its stages and slices. Edit its fence
           "creator": {
             "context": {
               "app": "ChatGPT",
+              "model": "GPT-6",
+              "session": "music-inc45-review-20261118"
+            },
+            "event_id": "1f24ac48-5733-5615-afbb-51d671316e1b",
+            "human": null,
+            "kind": "created",
+            "recorded_at": "2026-11-18T13:38:35.175856+00:00"
+          },
+          "events": [],
+          "profile": "eutonos.work-attribution.v1"
+        }
+      },
+      "id": "quick-music-settings-sync-20261118",
+      "status": "planned",
+      "summary": "Assigned lane (unstarted): DJ settings persistence. Reproduce TODO in tests/dj-settings-relay.test.ts. Fix web/dj-settings-store.ts so a newer relay updatedAt supersedes an older dirty cache without POST; preserve retry for newer pending local edits. Isolated worktree; focused Node and Chromium settings checks. Do not change phone relay/auth. Source pin 55576f6.",
+      "title": "EMF-S21 follow-up: reconcile stale settings cache versus relay",
+      "type": "quick"
+    },
+    {
+      "extensions": {
+        "attribution": {
+          "creator": {
+            "context": {
+              "app": "ChatGPT",
+              "model": "GPT-6",
+              "session": "music-inc45-review-20261118"
+            },
+            "event_id": "46fb90f4-90b9-5f64-ad8d-99057c33edd9",
+            "human": null,
+            "kind": "created",
+            "recorded_at": "2026-11-18T13:38:35.175856+00:00"
+          },
+          "events": [],
+          "profile": "eutonos.work-attribution.v1"
+        }
+      },
+      "id": "quick-music-dislike-dedup-20261118",
+      "status": "planned",
+      "summary": "Assigned lane (unstarted): song-source rating/dedup. Reproduce TODO in tests/dj-sources.test.ts: folder-disliked SHA becomes playable via a duplicate Music Studio take. Fix scripts/dj-sources.ts rating precedence without breaking Music Studio sync, Undo, or queue. Isolated worktree; focused Node and Chromium sources checks. Do not change phone relay/auth. Source pin 55576f6.",
+      "title": "EMF-S21 follow-up: preserve dislikes across duplicate song sources",
+      "type": "quick"
+    },
+    {
+      "extensions": {
+        "attribution": {
+          "creator": {
+            "context": {
+              "app": "ChatGPT",
               "model": null,
               "session": "chatgpt-emf-s20-20261116"
             },
