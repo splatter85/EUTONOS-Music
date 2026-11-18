@@ -6,6 +6,8 @@ Slice: [EMF-S21](campaigns/EMF_INITIAL_INFRASTRUCTURE.md) · Handoff: [EMF-S21-H
 
 **Status:** Part A is merged into local `main` (recorded in the campaign at `9010f27`). Part B (trusted tempo grids and the dual tempo ramp) is built on a worker branch and is described in [Part B](#part-b-trusted-tempo-grids-and-the-dual-tempo-ramp); pairwise scoring, re-ranking and clash estimates are not started. **Listening NOT TESTED.** Everything below is plan data, unit tests and offline renders. None of it shows that a handover sounds good.
 
+The early Part A and Part B sections record their original policies. Current Auto uses a shortest safe layered entry as its final fallback, and the owner can explicitly request a cut. The maximum WSOLA stretch is 15%. Pair search defaults to off. See [the owner decisions](#owner-decisions-2026-11-16-layered-entries-no-automatic-cut-15-stretch-and-the-explore-menu) and [the ladder](#pair-search-engine-increment-3).
+
 ## What changed for the set DJ
 
 | Before (S18–S20) | S21 Part A |
@@ -132,7 +134,7 @@ Supersedes the older three-value log for new ratings (old browser ratings are mi
 
 - The 64 ms direct-to-split crossfade at the start of a choreography is **not modelled by the evaluator**, so a short tonal change there is neither measured nor judged.
 - The 6 s whole-song analysis deadline falls back to a start-of-song entry; no later phrase is considered in that case.
-- `replayOverrides` has **no consumer** yet; recorded plans are not replayed anywhere.
+- At the Part A review there was no replay consumer. The [offline replay command](#replay-and-regression-engine-increment-5) now re-plans a recorded selection.
 - After a blend, Next may be unavailable for a long window (the outgoing deck is busy until the handover ends). This was **not measured**.
 
 ## Part B: trusted tempo grids and the dual tempo ramp
@@ -334,7 +336,7 @@ The nine songs of the local rated pack were analysed read-only in place, with no
 
 Songs are analysed before play and the results are kept. This is engineering only; nothing here is listening evidence.
 
-- **Schema `em.song-dossier.v1`** (`web/song-dossier.ts`): a validated, capped record of numbers and hashes (tempo, beat/downbeat grid, key, sections, cues, loudness, quality flags, versions, analysis cost). No audio, path, title or personal text. Keyed by audio sha256 + analysis version (`song-dossier@1+mix-analysis-v5+mix-structure@1`) + requested-tempo/downbeat hint. Strict on write and on read.
+- **Schema `em.song-dossier.v1`** (`web/song-dossier.ts`): a validated, capped record of numbers and hashes (tempo, beat/downbeat grid, key, sections, cues, loudness, quality flags, versions, analysis cost). No audio, path, title or personal text. The increment 2 key used audio SHA-256, analysis version `song-dossier@1+mix-analysis-v5+mix-structure@1` and the requested-tempo/downbeat hint. [Increment 4](#analysis-extensions-engine-increment-4) adds the bar-analysis version to the key. Strict on write and on read.
 - **PC store**: relay `GET /api/dj/dossiers`, `GET /api/dj/dossiers/<id>`, `POST /api/dj/dossier` (token, origin and loopback guarded) write atomically to git-ignored `local/song-dossiers/` (`scripts/song-dossier-file.ts`: no symlink following, no paths in errors, caps 96 KiB per dossier, 512 files, 32 MiB). It survives throwaway browser profiles such as `npm run phone:host`.
 - **Browser** (`web/song-dossier-store.ts`, `web/studio-dossiers.ts`): memory, then IndexedDB, then relay. A scheduler analyses missing or stale songs one at a time (now playing, next, queue, rest), pauses during a handover or pending Next, backs off after failures, and re-analyses when the analysis version changes. The page shows "Analysed 7/9 · next ready" and the phone card carries it in `DjStatus.analysis`. `?dossiers=off` disables it (the older lazy-load browser checks use it).
 - **Limits**: a dossier cannot rebuild the planner's full `MixAnalysis`; "next ready" means a current dossier exists and the planner's analysis cache is warm, and the planner's 6 s deadline fallback is unchanged. Importers do not write dossiers yet. No Node CLI. Real phone, macOS/Linux and listening are NOT TESTED.
@@ -422,7 +424,7 @@ A later clarification added two points. Plain crossfades, the echo reset, the di
 
 ### 15% stretch (decision B, `transition-policy@3`)
 
-- **Limits.** WSOLA (`eutonos-wsola@1`) and `MIX_LIMITS` now accept tempo ratios from 0.85 to 1.15. The dual ramp's reach grows to about 35.3% (1.15² − 1).
+- **Limits.** WSOLA (`eutonos-wsola@1`) and `MIX_LIMITS` now accept tempo ratios from 0.85 to 1.15. The meet band ends at 32.25% (1.15² − 1). In the bridge band the dual ramp can still reach a common tempo through a gap of about 35.3% (1.15 / 0.85 − 1).
 - **Bands.** Band edges belong to the lower band.
 
   | Gap | Band | Auto order |
@@ -455,7 +457,7 @@ A later clarification added two points. Plain crossfades, the echo reset, the di
   - The Windows deck gate found this with seed `1763426704` (1 of 20 seeds tried on its 174 BPM, 20-bar fixture). The set gate hit it once with a fresh seed.
   - The deck gate now pins that seed, so it exercises the re-choose.
 - **Determinism.** The result is deterministic per seed.
-- **Plan record.** `menu` is optional: `{policy, seed, attempt, chosen, alternatives[{key, weight}]}`. `alternatives` are planned candidates, not pre-checked ones; failed draws are in `rejected[]`. "Why this handover" names the draw and the menu.
+- **Plan record.** The optional `menu` contains `policy`, `seed`, `attempt`, `chosen` and an `alternatives` array of `{key, weight}` objects. `alternatives` are planned candidates, not pre-checked ones; failed draws are in `rejected[]`. "Why this handover" names the draw and the menu.
 - **Where it is the default.** On Studio's set page, the Explore checkbox is now checked by default, and the seed field takes a fresh seed on each page load. Set Auto and Next therefore explore unless the owner unticks it. The seed is shown, so a given transition can be replayed. The player API and scripts still default to deterministic Auto, so the tests and the owner-song run stay reproducible.
 - **What explore never does.** It never plans a cut, and the last rung still comes last.
 
@@ -545,7 +547,7 @@ The search is **off by default**, both in the player API and on the Studio set p
 | Part | File | Version | Role |
 | --- | --- | --- | --- |
 | Candidate generator | `web/engine-candidates.ts` | `engine-candidates@1` | Every exit and entry, each recipe family, hard pruning; outputs `CandidateSpec` (design 2.4) |
-| Stage-1 model | `web/engine-model.ts` | `engine-model@1` | Score from the two dossiers only; unsupported terms marked absent |
+| Stage-1 model | `web/engine-model.ts` | `engine-model@1` in this increment, `engine-model@2` from increment 4 | Score from the two dossiers only, with unsupported terms marked absent |
 | Anytime search | `web/engine-search.ts` | `pair-search@1` | Top-K render-and-check per slot, nearest slot first; `PairPlanTable` |
 | Ladder | `web/engine-ladder.ts` | `engine-ladder@1` | L0 and L1 picks; rung names |
 | Record and journal | `web/engine-journal.ts` | `pair-search@1` | Optional `engine` field on `em.transition-plan.v1`; in-memory decision journal |
@@ -586,7 +588,7 @@ The model reads the two dossiers only: tempo, grid confidence, global key, secti
 - **variety** against the previous handover's family;
 - **a small family base.**
 
-These terms are **absent** and recorded as such in every score (`absent`):
+The increment 3 model recorded the following terms in `absent`. [Increment 4](#analysis-extensions-engine-increment-4) makes bar evidence available when both selected intervals have measurements.
 - per-bar loudness;
 - lowShare and kick onsets;
 - lead presence;
@@ -706,11 +708,29 @@ One existing gate changed, with comments in the file: `mix-precheck-browser-chec
 ### Known limits (this pass)
 
 - Nothing here was heard. The model weights, K, the far-below margin and the keep limits are engineering values, not calibrated by listening or ratings.
-- The model is section-level. Bar-level loudness, low-band and lead terms wait for increment 4.
+- At increment 3, the model used section-level proxies. [Increment 4](#analysis-extensions-engine-increment-4) adds measured loudness and low-band terms. Direct lead-presence evidence remains unavailable.
 - Shadow and live use whole-song analyses for the table. The existing L2 path still uses its windowed analysis.
 - Analyzed recipes are generated only on cue or section-end exits, with the planner choosing the entry, so not every exit × entry pair is tried for beat-matched recipes.
 - Kept heavy renders cost memory; at most 4 are kept. Browser memory was not measured.
 - Windows only. macOS and Linux were not run. The real phone and audio devices were not tested. Listening is NOT TESTED.
+
+## Analysis extensions (engine increment 4)
+
+New analyses can include `analysisExtensions` with version `mix-bars@1` in an `em.song-dossier.v1` record. It adds up to 256 measured bar intervals alongside the existing `mix-structure@1` sections. `measuredBars` counts intervals before that cap. Each retained interval carries its time bounds, K-weighted ungated loudness, low-band power share, kick-onset count and drum-less classification when evidence supports it. The extension also records measured song edges, bar-phase evidence and supported alternatives to the selected tempo. Old dossiers still parse with the extension absent. The current cache key uses `song-dossier@1+mix-analysis-v6+mix-structure@1+mix-bars@1`, so a new request can detect stale evidence.
+
+Measurements use the bounded original-channel analysis windows. Intervals without those samples do not acquire measurements by inference; a physical lead-in or tail without measured coverage stays `null`. At high sample rates, the channel-sample transfer cap can leave the tail unmeasured.
+
+The `engine-model@2` stage-1 score can add `barLoudness` and `barLowClash` when it has the required measurements immediately before A's exit and at B's entry. `barDrumOverlap` uses the drum-less classifications for a non-beat-locked overlap. `songEdges` can account for an entry in the lead-in or an exit in the tail or fade. Beat-locked candidates can use `barPhaseAmbiguity` and `tempoRivalAmbiguity` when phase or rival-tempo evidence is present. The original section-level terms still apply. Pair search records unavailable evidence in `absent`, including direct lead presence, local chroma and the learned prior. The score ranks candidates for checking. The pre-check retains the frozen true-peak ceiling.
+
+## Replay and regression (engine increment 5)
+
+Run the synthetic golden journal with `npm run transitions:replay -- --golden`. To replay a local recording, use `npm run transitions:replay -- --journal FILE --pack DIRECTORY` with a JSONL journal and its matching PCM16 pack. The recorded song identities, hashes and playback sample rate must match. The command re-plans the selected recipe and cue frames, renders it and runs the offline pre-check.
+
+A bare plan supplies no evaluation baseline. A legacy feedback entry can supply its recorded verdict. An `em.transition-handover.v1` entry can supply the original verdict and measurements. Set `kind` to `precheck` for an attempted plan or `handover` for a completed handover. The report identifies each changed field. Missing songs produce a per-entry `not replayable` result. Replay uses the native outgoing recording. `fromGain` sets its gain and `fromWindow` selects its analysis window. When omitted, replay assumes unity gain and merged song analysis. It checks the selected plan only. Rebuilding the original queue, search and prior playback is outside its scope.
+
+Replay compares only historically recorded measurement fields; newly available current fields are not historical differences. The limits are 8 MiB per journal, 8,192 entries and 32 KiB per row. Exit 0 means completed without observed differences, including entries with no baseline; exit 2 means recorded differences; exit 1 means invalid input or at least one entry that is not replayable, taking precedence over exit 2. Inspect the per-entry outcome to distinguish reproducibility evidence from a missing baseline.
+
+`npm run transitions:report -- --journal FILE` groups ratings by recorded ladder rung and engine confidence badge. An arm is the played recipe, including the style for layered entries. When the journal identifies final handovers, the rate for an arm is its number of distinct rated handover plan IDs divided by its number of distinct played plan IDs. Ratings alone cannot supply the denominator.
 
 ## DJ booth settings
 
@@ -736,8 +756,8 @@ Status: built on branch `worktree-agent-a3617d6ec8aed19f5`, Windows only. Engine
 
 **Validation.** `web/dj-settings.ts` is the single owner (`parseDjSettings`, `mergeDjSettings`): unknown keys are ignored, a bad value rejects the whole request, nothing is half-applied. Stored settings that fail validation fall back to the defaults.
 
-**Stamp and testing.** Each plan record and each rating carries an optional `settings` stamp: a short id (`ds-` + FNV-1a of the canonical snapshot) plus the snapshot. An all-DJ object always has the constant default id. A player that has never had settings applied stamps nothing (older ratings stay valid). `scripts/transitions-report.ts` adds three groupings, by settings id, by style (recipe or layered entry style), and by style within a settings id, and prints a legend mapping each id to its settings. "Why this handover" shows the stamp id and a one-line summary.
+**Stamp and testing.** Each plan record and each rating carries an optional `settings` stamp: a short id (`ds-` + FNV-1a of the canonical snapshot) plus the snapshot. An all-DJ object uses the default id when there is no URL override. A pair-search URL override also contributes to the id. A player that has never had settings applied stamps nothing (older ratings stay valid). `scripts/transitions-report.ts` adds three groupings, by settings id, by style (recipe or layered entry style), and by style within a settings id, and prints a legend mapping each id to its settings. "Why this handover" shows the stamp id and a one-line summary.
 
-**Persistence.** Browser `localStorage` (`eutonos-music.dj-settings.v1`) plus `local/dj-settings/settings.json` through the relay (gitignored, 8 KiB cap, symlink and junction refusal, atomic tmp + rename, serialized writes, `rev` counter). The newest `updatedAt` wins between the browser cache and the PC file; the Studio and phone poll every 3 s (no push channel). A change applies in the page immediately; if the relay is unreachable it is kept locally and pushed on the next sync (the card says "Queued"). The older `#set-explore` checkbox and `#set-pair-search-mode` select remain as mirrors of the settings.
+**Persistence.** Browser `localStorage` (`eutonos-music.dj-settings.v1`) plus `local/dj-settings/settings.json` through the relay (gitignored, 8 KiB cap, symlink and junction refusal, atomic tmp + rename, serialized writes, `rev` counter). The newest `updatedAt` wins between the browser cache and the PC file; the Studio and phone poll every 3 s (no push channel). A change applies in the page immediately; if the relay is unreachable it is kept locally and pushed on the next sync (the card says "Queued"). A known sync defect affects an older pending browser edit. When the PC file has a newer `updatedAt`, the browser can still overwrite it. [Regression test](../tests/dj-settings-relay.test.ts). The older `#set-explore` checkbox and `#set-pair-search-mode` select remain as mirrors of the settings.
 
 **Checks.** `tests/dj-settings.test.ts`, `tests/dj-settings-player.test.ts`, `tests/dj-settings-relay.test.ts`, `scripts/dj-settings-browser-check.ts` (`npm run check:browser`).

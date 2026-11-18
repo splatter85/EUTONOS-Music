@@ -1,6 +1,6 @@
 # Transition engine design
 
-**Status: PROPOSAL (design only, 2026-11-16).** Nothing in this document is built. It was written against `main` at `e54f3a2` (EMF-S21 Part A and Part B merged). Another worker is changing `src/mix-analysis.ts`, `src/mix-planner.ts`, `web/transition-policy.ts` and `web/set-mode.ts` at the same time (structure analysis and cut avoidance), so some findings in section 1 may already be moving.
+**Design baseline, 2026-11-16.** The proposal and historical measurements below describe `main` at `e54f3a2` (EMF-S21 Part A and Part B merged). The [owner decisions](#owner-decisions-2026-11-16-in-chat) supersede the original 8% stretch proposal and automatic-cut fallback. The current stretch ceiling is 15%, and the final automatic rung is the shortest safe layered entry. A cut requires an explicit owner selection. [Implemented planner policy](S21_TRANSITION_PLANNER.md#owner-decisions-2026-11-16-layered-entries-no-automatic-cut-15-stretch-and-the-explore-menu).
 
 **Listening NOT TESTED.** Nothing here claims that any transition sounds good. Three kinds of statement are kept apart:
 
@@ -512,8 +512,8 @@ No audio, no paths, no personal data, as with `em.transition-feedback.v1`.
 
 ### 7.4 Replay and golden fixtures
 
-- **Replay.** `replayOverrides` exists with no consumer. [repo] A Node command re-plans, re-renders and re-evaluates journal entries against the current code, and reports which verdicts and measures changed. It needs the songs to be present locally; without them it reports "not replayable" per entry.
-- **Golden fixtures.** Synthetic songs with known structure: lead-in, intro, main, breakdown, outro; tempos across 90–128; keys near and far; a 3:2 trap; a synthetic lead line; a hot master near full scale. Extend `scripts/generate-fixtures.ts`.
+- **Replay.** Engine increment 5 re-plans the recorded selection, renders it and compares the offline pre-check with the recorded verdict and measures when supplied. The Node command reports a missing song as `not replayable` for that entry. [Replay inputs and command](S21_TRANSITION_PLANNER.md#replay-and-regression-engine-increment-5).
+- **Golden fixtures.** The [committed replay journal](../fixtures/transition-replay/golden.jsonl) uses original synthetic audio. The broader design matrix proposed songs with known structure: lead-in, intro, main, breakdown, outro; tempos across 90–128; keys near and far; a 3:2 trap; a synthetic lead line; a hot master near full scale. Extend `scripts/generate-fixtures.ts`.
 - **Golden assertions** are about decisions, not sound: for each tempo-gap band the engine returns a non-cut plan when a dissolve is feasible; the ladder rung is as expected; the same seed gives the same plan; a version bump invalidates tables.
 - Synthetic fixtures prove the plumbing. They prove nothing about real songs or about listening.
 
@@ -608,6 +608,8 @@ Each increment is shippable and testable. Tiers follow the owner's cost preferen
 | 6 | **Learning** | Priors snapshot, bounded Thompson sampling, explore cap, tag handling | Simulated ratings move the preferred arm in the expected direction and no further than the bound. No explore draw is ever below the safety floor. Deleting the snapshot restores defaults. Same ratings give the same snapshot | Opus design, Sonnet build |
 | 7 | **Tempo bridges and tails** | Beatless bridge, drum-loop bridge, echo-time choices, reverb tail, lead-presence tier | Gaps of 17–42% produce bridge candidates when a drum-less section or a loopable bar exists; each passes its own claims on fixtures | Opus |
 | 8 | **Audition and S22/S24 hooks** | A/B audition panel; teaser and sweetening intents through the engine | Paired choices are logged; a teaser is checked and can be cancelled or held | Sonnet, after S22 |
+
+For the delivered scope of increments 4 and 5, see [analysis extensions](S21_TRANSITION_PLANNER.md#analysis-extensions-engine-increment-4) and [replay and regression](S21_TRANSITION_PLANNER.md#replay-and-regression-engine-increment-5). The table records the original design targets.
 
 Increment 1 comes first because it is small and removes the direct cause of the reported cuts. Increment 2 comes before any search or learning because both read the dossier.
 
