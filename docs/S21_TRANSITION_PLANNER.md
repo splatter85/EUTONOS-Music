@@ -4,7 +4,7 @@ Slice: [EMF-S21](campaigns/EMF_INITIAL_INFRASTRUCTURE.md) · Handoff: [EMF-S21-H
 
 **Source:** `web/transition-policy.ts` (policy, entry rule, explore, plan record, ratings), `web/eq-choreography.ts` (LR4 split, choreographies), `src/mix-planner.ts`, `src/mix-transition.ts`, `src/player.ts`, `web/mix-evaluator.ts` (`transition-safety@1`), `web/set-mode.ts` and `web/studio.ts` (readout). The two new modules live in `web/` because the unchanged loopback server only serves an allowlist of `dist/src` modules.
 
-**Status:** Part A is merged into local `main` (recorded in the campaign at `9010f27`). Part B (trusted tempo grids and the dual tempo ramp) is built on a worker branch and is described in [Part B](#part-b-trusted-tempo-grids-and-the-dual-tempo-ramp); pairwise scoring, re-ranking and clash estimates are not started. **Listening NOT TESTED.** Everything below is plan data, unit tests and offline renders. None of it shows that a handover sounds good.
+**Current status (2026-11-18):** EMF-S21 Part A, Part B (trusted tempo grids and dual ramp), structure and cut avoidance, song dossiers and background analysis, layered entries/no automatic cut/15% stretch, and pair-search engine increment 3 are in local main at `9140b66` (pair-search merge `2d30bd3`). Engine increments 4-5 were reviewed and Windows-tested at `55576f6` on isolated `work/chatgpt-inc4-5` but are **not in main**. Two existing defects remain planned separately. [Coordinator review](reviews/EMF_S21_INC4_5_COORDINATOR_REVIEW_20261118.md); [handoff](handoffs/CHATGPT-INC4-5-REPORT.md). **Listening and physical output NOT TESTED.** Older Part A and Part B status sections below are dated checkpoints, not current delivery claims.
 
 The early Part A and Part B sections record their original policies. Current Auto uses a shortest safe layered entry as its final fallback, and the owner can explicitly request a cut. The maximum WSOLA stretch is 15%. Pair search defaults to off. See [the owner decisions](#owner-decisions-2026-11-16-layered-entries-no-automatic-cut-15-stretch-and-the-explore-menu) and [the ladder](#pair-search-engine-increment-3).
 
@@ -141,7 +141,7 @@ Supersedes the older three-value log for new ratings (old browser ratings are mi
 
 **Source:** `src/mix-analysis.ts` (`mix-analysis-v5`, `tempo-relation@1`, `requested-downbeat@1`, `gridAlignedAnalysis`), `src/time-pitch.ts` (ramp-in map, `composeRampInStart`, `outgoingStretchPeakLimit`), `web/transition-policy.ts` (`transition-policy@2`, `dual-ramp@1`), `src/mix-planner.ts`, `src/mix-transition.ts` (`prepareOutgoingStretch`), `src/player.ts`, `web/mix-evaluator.ts`, `web/mix-precheck*.ts` and `web/deck-readout.ts`. Tests: `tests/s21-partb.test.ts` and the Part B case in `tests/set-mode.test.ts`.
 
-**Status:** built on a worker branch, not merged. **Listening NOT TESTED. Real phone NOT TESTED.** macOS and Linux NOT RUN. `mix-evaluation-thresholds@1` and `scripts/serve.ts` are unchanged.
+**Historical Part B build checkpoint:** Part B was not merged at the time of this worker report. It was subsequently integrated into local main at `e54f3a2`; isolated increment 4 now uses `mix-analysis-v6`, while this section retains original `mix-analysis-v5` evidence. **Listening NOT TESTED. Real phone NOT TESTED.** macOS and Linux not run for this checkpoint. `mix-evaluation-thresholds@1` and `scripts/serve.ts` remain unchanged.
 
 ### The bug it fixes
 
