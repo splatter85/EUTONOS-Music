@@ -118,9 +118,15 @@ try {
       if (results.some(r => r.status !== 'prepared')) throw new Error(JSON.stringify(results));
       return ctx.startRendering();
     }
-    const hot = await hotRender(), hotAgain = await hotRender();
-    let identical = hot.length === hotAgain.length;
-    for (let c = 0; c < 2 && identical; c++) { const a = hot.getChannelData(c), b = hotAgain.getChannelData(c); for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) { identical = false; break; } }
+    // Three separate contexts: Chromium's per-input summing order varies between contexts, so this
+    // also guards the rack's binary summing tree (fx-rack.ts pairTree).
+    const hot = await hotRender();
+    let identical = true;
+    for (let k = 0; k < 2; k++) {
+      const again = await hotRender();
+      identical &&= hot.length === again.length;
+      for (let c = 0; c < 2 && identical; c++) { const a = hot.getChannelData(c), b = again.getChannelData(c); for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) { identical = false; break; } }
+    }
     Object.assign(metrics, {hotMasterDbtp: dbtp(hot), hotDeterministic: identical});
 
     // 3. Echo delay +-1 frame, throw closes at N beats, tail <= 8 s (rack-only output: dry not summed).
@@ -207,7 +213,7 @@ try {
   report.checks.push(`real worklet latency ${m.latencyFrames} frames (${(m.latencyMs as number).toFixed(3)} ms at 48 kHz); below the ceiling output equals input delayed, max error ${m.identityMaxError}`);
   assert.ok((m.hotMasterDbtp as number) <= -1 + 0.05, `hot master ${m.hotMasterDbtp} dBTP`);
   assert.equal(m.hotDeterministic, true);
-  report.checks.push(`hot fixtures (+3.5 dBFS square / inter-sample overs) with echo, reverb, riser and impact firing: master ${(m.hotMasterDbtp as number).toFixed(3)} dBTP; two renders bit-identical`);
+  report.checks.push(`hot fixtures (+3.5 dBFS square / inter-sample overs) with echo, reverb, riser and impact firing: master ${(m.hotMasterDbtp as number).toFixed(3)} dBTP; three renders bit-identical`);
   assert.ok(Math.abs((m.echoMeasuredFrames as number) - (m.echoExpectedFrames as number)) <= 1, `echo ${m.echoMeasuredFrames} vs ${m.echoExpectedFrames}`);
   report.checks.push(`echo delay measured ${m.echoMeasuredFrames} frames vs beat fraction ${m.echoExpectedFrames}`);
   assert.equal(m.throwCloseBeatsFrames, m.throwExpectedFrames);
