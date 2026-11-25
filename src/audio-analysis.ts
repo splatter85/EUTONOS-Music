@@ -137,7 +137,7 @@ export function measureLoudness(samples: readonly (Float32Array | Float64Array)[
 }
 
 /** BS.1770-5 Annex 2, Table 1: each row here is one polyphase column. */
-const TRUE_PEAK_PHASES: readonly (readonly number[])[] = [
+export const TRUE_PEAK_PHASES: readonly (readonly number[])[] = [
   [0.001708984375, 0.010986328125, -0.0196533203125, 0.033203125, -0.0594482421875,
     0.1373291015625, 0.97216796875, -0.102294921875, 0.047607421875, -0.026611328125,
     0.014892578125, -0.00830078125],
