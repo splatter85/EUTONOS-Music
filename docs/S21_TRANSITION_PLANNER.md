@@ -725,6 +725,7 @@ Status: built on branch `worktree-agent-a3617d6ec8aed19f5`, Windows only. Engine
 | Allowed styles | 8 route-free styles: crossfade, echo reset, filter dissolve, tone dissolve, layered bass-, mid-, high-, drums-first | all 8 |
 | Max stretch | 8% / 15% | 15% |
 | Wait for a better exit | 0 / 4 / 8 bars | 8 |
+| Learning (engine increment 6) | off / on | on, at most 1 explore draw in 4 handovers |
 
 **Rules.**
 - Unticked styles are never chosen. A hard cut is not in the list and is never a fallback. The last ticked style cannot be unticked (the card puts the box back and says why; the validators reject an empty list).
@@ -741,3 +742,41 @@ Status: built on branch `worktree-agent-a3617d6ec8aed19f5`, Windows only. Engine
 **Persistence.** Browser `localStorage` (`eutonos-music.dj-settings.v1`) plus `local/dj-settings/settings.json` through the relay (gitignored, 8 KiB cap, symlink and junction refusal, atomic tmp + rename, serialized writes, `rev` counter). The newest `updatedAt` wins between the browser cache and the PC file; the Studio and phone poll every 3 s (no push channel). A change applies in the page immediately; if the relay is unreachable it is kept locally and pushed on the next sync (the card says "Queued"). The older `#set-explore` checkbox and `#set-pair-search-mode` select remain as mirrors of the settings.
 
 **Checks.** `tests/dj-settings.test.ts`, `tests/dj-settings-player.test.ts`, `tests/dj-settings-relay.test.ts`, `scripts/dj-settings-browser-check.ts` (`npm run check:browser`).
+
+## Learning (engine increment 6)
+
+Status: built on branch `work/emf-s21-inc6-learning`, Windows only, pending coordinator review and merge. Engineering evidence only; listening is NOT TESTED. Nothing below says a learned choice sounds better.
+
+**Idea.** Ratings nudge which already-safe plan is picked. They never decide whether a plan is safe. The learner only reorders or reweights candidates that have already passed the evaluator, and only within a fixed bound.
+
+**Parts and versions.**
+
+| Part | Version | Where |
+| --- | --- | --- |
+| Learner policy | `engine-learning@1` | `web/engine-learning.ts` (`LEARNING_POLICY`) |
+| Rating values | `rating-map@1`: love 1, like 0.75, ok 0.4, dislike 0 | `RATING_VALUE_MAP` (a named constant; the owner has not settled these values yet, so a change means a new version) |
+| Prior snapshot | `em.transition-prior.v1` | `local/transition-priors/priors.json` (git-ignored) |
+| Plan-record field | optional `learning` | `web/learning-record.ts` |
+
+**Model.** Each arm has a Beta "liked" posterior. A rating adds its mapped value to the success count, and each plan counts once, by its latest rating. Arms come from the dimensions that `explore-menu@1` and the plan record already carry: `family:` (the menu key: recipe, route-free recipe or `fallback-layered-entry/<style>`), `choreo:`, `overlap:` (none, short ≤2 bars, medium ≤8, long), `entry:` (the entry style) and `tempo:` (native, meet, a stretch strategy). Shrinkage is hierarchical: a global prior (0.5, strength 2), then the arm's parent (a family group or the dimension), then the arm across all contexts, then the arm in its tempo band, then the arm in its full context (k = 4 at each level). Context buckets are the tempo-gap band plus the analysed A exit and B entry section labels, and only where the data exists. Key relation and energy direction are not recorded yet, so they are left out rather than invented. Cut plans are never learned from.
+
+**Selection.** For each handover the explore cap chooses one of:
+- **explore**: today's plain `explore-menu@1` draw, which ignores the priors. At most 1 handover in any 4 (`exploreCap {window 4, max 1}`).
+- **learned**: one seeded Thompson draw per arm. A candidate's term is `0.2 × (2θ − 1)` plus a tag nudge, clamped to ±0.2. On the explore menu each weight is multiplied by `1 + term`, so it moves by at most ±20%, and the menu's floor (`floorShare` 0.5) still applies afterwards. Variety stays, and no style drops below the floor. In live pair search (L0) the term is a fraction of the checked plans' score range (at least 0.1). Analysis and evaluation still dominate.
+- **auto**: deterministic Auto when explore is off.
+
+Learning only acts once booth settings are applied and explore is on. A manual (owner) recipe or choreography choice records no learning field. The rejection ladder, the safety floor, the no-automatic-cut rule (the last rung is the shortest safe layered entry), WSOLA 0.85–1.15 and the true-peak ceiling are unchanged. Pair search stays off by default.
+
+**Tags.** Tags never become arm values. "Too long", "too short" and "too abrupt" move one overlap-preference parameter, which shifts long against short overlaps by at most half the bound. Defect tags (volume jump, bass clash, clashing beat or key, vocals clash, audible tempo change, thin layered entry) and the positive "great …" tags become labelled calibration examples in the snapshot, for later evaluator calibration.
+
+**Control.** Learning is a booth setting (`learning`: off or on, Manual or DJ decides). DJ decides is on, with the 1-in-4 cap. Off keeps today's behaviour: every handover is an explore draw. The change is additive. Older settings files parse, and the default stamp id is unchanged because DJ-decides learning is left out of the stamp snapshot.
+
+**Records.** When learning applies, the plan record carries `learning`: the selection kind (auto, explore or learned), the seed, the chance this plan had (exact for an explore draw over the recorded alternatives; estimated from 256 seeded posterior samples for a learned draw), the prior snapshot's version, hash and rated-plan count, the mapping, the cap, the chosen arms and context, and the applied term. Records without the field keep their ids. "Why this handover" gains one Selection line.
+
+**Snapshot file.** `scripts/transition-priors-file.ts`: a 256 KiB cap, symlink and junction refusal on every path segment, and an atomic tmp + rename write. The snapshot is rebuilt deterministically from `local/transition-ratings/ratings.jsonl`, so the same ratings in any order give the same bytes, as canonical sorted-key JSON with a content hash. The relay rebuilds it after each new rating and serves it read-only at `GET /api/dj/priors` (same origin, token and DJ guard as the other DJ endpoints). The Studio reads it at start, after each rating and every 15 s while visible. Deleting the file returns the defaults until the next rating or rebuild. `npm run transitions:priors` rebuilds it, `-- --show` prints it and `-- --delete` removes it.
+
+**Report.** `npm run transitions:report` adds a "learning selection" grouping and a "Learner arms" section: each arm's rating count, raw mean, prior mean (its parent's shrunk mean) and posterior mean. Arms with fewer than 5 ratings are printed as "too small to read", with no means.
+
+**Checks.** `tests/engine-learning.test.ts`: rating map and versions; same ratings in any order give identical bytes; a tampered snapshot fails its hash; cuts are never learned and are refused on a menu; simulated ratings move the preferred arm the expected way and never past ±0.2; a 0.6 lead cannot be overturned; no draw below the floor over 300 seeds; the explore cap over 5,000 seeded handovers with random fallbacks; plan, feedback and settings compatibility; the snapshot file (atomic write, delete returns the defaults, size, invalid and junction refusal); the relay endpoint; the report. `tests/engine-learning-player.test.ts` runs four consecutive handovers through the real player and checks the recorded kinds, chance, prior hash, the cap and that learning off never uses the priors.
+
+**Known limits.** Cap history is per session and resets on reload. Shadow pair search does not apply learning. The device weighting for low-end tags is not implemented. Key-relation and energy-direction buckets wait for recorded data. The rating values and the ±20% bound are first guesses for the owner to revisit. Listening is NOT TESTED.

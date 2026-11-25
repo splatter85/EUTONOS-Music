@@ -11,6 +11,7 @@ import {FEEDBACK_RATINGS, FEEDBACK_TAG_LABELS, POSITIVE_TAGS, type FeedbackRatin
 import {latestPerPlan, type TransitionFeedback} from '../web/transition-feedback.js';
 import {describeSnapshot, summarizeSnapshot} from '../web/dj-settings.js';
 import {defaultFeedbackRoot, FeedbackFile} from './transition-feedback-file.js';
+import {armSummaries, buildPriorSnapshot, LEARNING_POLICY, RATING_VALUE_MAP, type ArmSummary} from '../web/engine-learning.js';
 
 export const REPORT_VERSION = 'em.transition-report.v1' as const;
 /** Below this many rated plans overall, nothing below is a finding. */
@@ -46,6 +47,12 @@ export interface TransitionReport {
   readonly negativeTagsByRecipe: Readonly<Record<string, readonly {readonly tag: string; readonly label: string; readonly count: number}[]>>;
   readonly best: readonly PlanSummary[];
   readonly worst: readonly PlanSummary[];
+  /**
+   * Engine increment 6: per-arm prior and posterior of the learner, rebuilt here from the same ratings (read only; the
+   * report never writes the snapshot). Arms under MIN_GROUP ratings are listed with their count only.
+   */
+  readonly learning: {readonly policy: string; readonly mapping: string; readonly values: Readonly<Record<string, number>>;
+    readonly priorHash: string; readonly ratings: number; readonly arms: readonly ArmSummary[]};
   readonly notes: readonly string[];
 }
 
@@ -78,6 +85,8 @@ const DIMENSIONS: readonly {readonly name: string; readonly of: (e: TransitionFe
     ? `${e.plan.entryStyle.style}${e.plan.entryStyle.bars ? ` ${e.plan.entryStyle.bars} bars` : ''}${e.plan.entryStyle.lastRung ? ' (last rung)' : ''}`
     : 'none recorded'},
   {name: 'explore menu', of: e => e.plan.menu ? `drawn from ${e.plan.menu.alternatives.length} candidates` : 'no menu (deterministic or manual)'},
+  // Engine increment 6: how the plan was selected (optional in older records).
+  {name: 'learning selection', of: e => e.plan.learning ? e.plan.learning.selection : 'none recorded (before learning or manual)'},
   // DJ booth settings: group by the exact settings that were active, by style, and by style within each settings id.
   {name: 'settings id', of: e => settingsIdOfEntry(e) + (e.plan.settings?.allowListOverridden ? ' (allow-list overridden)' : '')},
   {name: 'style (recipe or layered entry)', of: styleOfEntry},
@@ -109,6 +118,12 @@ function summarize(e: TransitionFeedback): PlanSummary {
     tempoGapPercent: Math.round(e.plan.tempo.gap * 1000) / 10, tempoBand: e.plan.tempo.band, entryFraction: Math.round(e.plan.to.skippedFraction * 1000) / 1000,
     entryRank: e.plan.to.entryRank, precheck: e.measured ? `${e.measured.status}${e.measured.reason ? `: ${e.measured.reason}` : ''}` : 'not recorded',
     fallbackAfterFailedChecks: e.measured?.fallbackAfterFailedChecks ?? null, tags: [...e.tags], note: e.note};
+}
+
+function learningSummary(all: readonly TransitionFeedback[]): TransitionReport['learning'] {
+  const snapshot = buildPriorSnapshot({ratings: all});
+  return {policy: LEARNING_POLICY.version, mapping: RATING_VALUE_MAP.version, values: {...RATING_VALUE_MAP.values}, priorHash: snapshot.hash,
+    ratings: snapshot.source.ratings, arms: armSummaries(snapshot, MIN_GROUP)};
 }
 
 /** `all` is every stored line (re-ratings included); only the latest rating per plan is analysed. */
@@ -143,8 +158,8 @@ export function buildReport(all: readonly TransitionFeedback[], source: {lines: 
       : `Too few ratings (${entries.length} rated plans; at least ${MIN_TOTAL} are needed before even a rough pattern is worth reading). Treat everything below as individual anecdotes, not as findings.`;
   return {version: REPORT_VERSION, source: {lines: source.lines, skippedLines: source.skipped, ratingsEntries: all.length}, ratedPlans: entries.length,
     replacedRatings: all.length - entries.length, enoughData, verdict, byRating, groups, settingsLegend, negativeTagsByRecipe,
-    best: best.map(summarize), worst: worst.map(summarize),
-    notes: ['Counts only. No significance test is run and nothing here changes the planner (learning is a later slice).',
+    best: best.map(summarize), worst: worst.map(summarize), learning: learningSummary(all),
+    notes: ['Counts only. No significance test is run. The report never changes the planner; the learner reads its own snapshot (local/transition-priors/priors.json), rebuilt by the relay after each rating or by npm run transitions:priors.',
       'Groups overlap: the recipe, tempo band and choreography are chosen together, so a difference may belong to a different dimension than the one it appears under.',
       'One listener on a few songs is not a general result; phone speakers and the lossy MP3 stream hide bass and mud problems, so a PC rating is stronger evidence for those.',
       'Ratings record what the owner said, not measured quality. The pre-check column is the DJ\'s own offline model, not listening.']};
@@ -168,6 +183,14 @@ export function formatReport(report: TransitionReport): string {
     for (const [id, s] of Object.entries(report.settingsLegend)) lines.push(`  ${id}: ${s.summary}`);
     lines.push('');
   }
+  const l = report.learning;
+  lines.push(`Learner arms (${l.policy}, ${l.mapping}: ${Object.entries(l.values).map(([k, v]) => `${k} ${v}`).join(', ')}; snapshot ${l.priorHash} from ${l.ratings} rated plans):`,
+    '  prior = the shrunk mean the arm starts from (its family or dimension); posterior = after its own ratings. Not significance; not listening.');
+  for (const a of l.arms) {
+    lines.push(a.small ? `  ${a.arm.padEnd(44)} n=${String(a.ratings).padStart(3)}  [too small to read]`
+      : `  ${a.arm.padEnd(44)} n=${String(a.ratings).padStart(3)}  raw ${a.rawMean}  prior ${a.priorMean}  posterior ${a.posteriorMean}${a.unrated ? `  unrated ${a.unrated}` : ''}`);
+  }
+  lines.push('');
   lines.push('Most common complaint tags per recipe:');
   for (const [recipe, tags] of Object.entries(report.negativeTagsByRecipe)) {
     lines.push(`  ${recipe}: ${tags.length ? tags.map(t => `${t.label} x${t.count}`).join(', ') : 'no complaint tags'}`);

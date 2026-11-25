@@ -21,6 +21,7 @@ import {FeedbackFile, FeedbackFileError} from './transition-feedback-file.js';
 import {DossierFileError, SongDossierFile} from './song-dossier-file.js';
 import {isDossierId} from '../web/song-dossier.js';
 import {DjSettingsFile, DjSettingsFileError} from './dj-settings-file.js';
+import {TransitionPriorsFile, TransitionPriorsFileError} from './transition-priors-file.js';
 import {DjSources, SourcesError} from './dj-sources.js';
 import {isRateAction, parseTickPatch} from '../web/dj-sources.js';
 import {parseControlCommand, sanitizeDjStatus, type DjStatus, type RelayStatus,
@@ -210,6 +211,8 @@ export function createPhoneRelay(options: PhoneRelayOptions = {}): PhoneRelay {
   const feedbackFile = new FeedbackFile(options.feedbackRoot);
   const dossierFile = new SongDossierFile(options.dossierRoot ?? options.feedbackRoot);
   const settingsFile = new DjSettingsFile(options.settingsRoot ?? options.feedbackRoot);
+  // Engine increment 6: the prior snapshot lives beside the ratings (local/transition-priors/) and is rebuilt from them.
+  const priorsFile = new TransitionPriorsFile(options.feedbackRoot);
   const sources = options.sources ?? new DjSources({...((options.sourcesRoot ?? options.feedbackRoot) !== undefined ? {root: (options.sourcesRoot ?? options.feedbackRoot)!} : {}), log});
   /** Time of the last phone-side request (status, live stream, control); DJ requests never set it. */
   let phoneSeenAt: number | null = null;
@@ -514,6 +517,21 @@ export function createPhoneRelay(options: PhoneRelayOptions = {}): PhoneRelay {
       } catch (error) { feedbackError(response, error); }
       return;
     }
+    if (path === '/api/dj/priors') {
+      // Engine increment 6: the stored prior snapshot, or null (the engine uses its defaults). Read only.
+      if (request.method !== 'GET') { response.setHeader('Allow', 'GET, OPTIONS'); plain(response, 405, 'Method not allowed'); return; }
+      try {
+        json(response, 200, {version: 'em.transition-prior-response.v1', snapshot: await priorsFile.read()});
+      } catch (error) {
+        if (error instanceof TransitionPriorsFileError && error.code !== 'unsafe') {
+          json(response, 200, {version: 'em.transition-prior-response.v1', snapshot: null, problem: `priors-${error.code}`});
+        } else {
+          fail(`priors store: ${error instanceof Error ? error.message : String(error)}`);
+          json(response, 409, {error: 'priors-unsafe'});
+        }
+      }
+      return;
+    }
     if (path === '/api/dj/dossiers') {
       if (request.method !== 'GET') { response.setHeader('Allow', 'GET, OPTIONS'); plain(response, 405, 'Method not allowed'); return; }
       try {
@@ -546,6 +564,12 @@ export function createPhoneRelay(options: PhoneRelayOptions = {}): PhoneRelay {
       try { parsed = JSON.parse(body.toString('utf8')); } catch { json(response, 400, {error: 'invalid-json'}); return; }
       try {
         const result = await feedbackFile.append(parsed);
+        // Engine increment 6: rebuild the prior snapshot from the whole ratings file (deterministic). Best effort: a
+        // failure is logged and never refuses the rating that was already stored.
+        if (!result.duplicate) {
+          try { await priorsFile.rebuild((await feedbackFile.read()).entries); }
+          catch (error) { fail(`priors rebuild failed: ${error instanceof Error ? error.message : String(error)}`); }
+        }
         json(response, 200, {ok: true, duplicate: result.duplicate, lines: result.lines});
       } catch (error) { feedbackError(response, error); }
       return;
@@ -700,7 +724,7 @@ export function createPhoneRelay(options: PhoneRelayOptions = {}): PhoneRelay {
     if (path === undefined) { plain(response, 404, 'Not found'); return; }
     const url = new URL(request.url ?? '/', 'http://relay.invalid');
     const handler = path.startsWith('/api/dj/')
-      ? (['/api/dj/ingest', '/api/dj/events', '/api/dj/status', '/api/dj/wanted', '/api/dj/rating', '/api/dj/ratings', '/api/dj/dossier', '/api/dj/dossiers', '/api/dj/settings', '/api/dj/sources'].includes(path) || path.startsWith('/api/dj/sources/pack/') ? handleDj(request, response, path, url) : Promise.resolve(plain(response, 404, 'Not found')))
+      ? (['/api/dj/ingest', '/api/dj/events', '/api/dj/status', '/api/dj/wanted', '/api/dj/rating', '/api/dj/ratings', '/api/dj/dossier', '/api/dj/dossiers', '/api/dj/settings', '/api/dj/sources', '/api/dj/priors'].includes(path) || path.startsWith('/api/dj/sources/pack/') ? handleDj(request, response, path, url) : Promise.resolve(plain(response, 404, 'Not found')))
       : isPhoneHost(request.headers.host, allowHosts)
         ? handlePhone(request, response, path)
         : Promise.resolve(plain(response, 400, 'Invalid host'));

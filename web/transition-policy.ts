@@ -12,6 +12,7 @@ import type {EntryStyle, LayeredEntryInfo} from './layered-entry.js';
 import {bassDropMinOverlap, CHOREOGRAPHY_LIMITS, CHOREOGRAPHY_VERSION, type ChoreographyName, type ChoreographyParams} from './eq-choreography.js';
 import {isEngineRecord, type EngineRecord} from './engine-journal.js';
 import {isSettingsStamp, type SettingsStamp} from './dj-settings.js';
+import {isLearningRecord, type LearningRecord} from './learning-record.js';
 
 /**
  * @2 (S21 Part B) kept every @1 band edge and limit; it only added the pitch-preserving dual tempo ramp
@@ -333,6 +334,11 @@ export interface TransitionPlanRecord {
    * like `entryStyle`: older records have none and keep their ids. Lets ratings be compared across settings.
    */
   readonly settings?: SettingsStamp;
+  /**
+   * Transition engine increment 6 (engine-learning@1): selection kind (auto, explore, learned), seed, the chance this
+   * plan had of being picked and the prior snapshot in force. Optional and compatible like `entryStyle`.
+   */
+  readonly learning?: LearningRecord;
   readonly why: readonly string[];
   readonly rejected: readonly {readonly recipe: string; readonly reason: string}[];
 }
@@ -414,7 +420,8 @@ export function validateTransitionPlanRecord(value: unknown): TransitionPlanReco
       r.menu.alternatives.length <= EXPLORE_MENU_POLICY.maxAlternatives && r.menu.alternatives.some(a => a.key === r.menu!.chosen) &&
       r.menu.alternatives.every(a => typeof a.key === 'string' && a.key.length <= 64 && Number.isFinite(a.weight) && a.weight > 0)) &&
     (r.engine === undefined || isEngineRecord(r.engine)) &&
-    (r.settings === undefined || isSettingsStamp(r.settings));
+    (r.settings === undefined || isSettingsStamp(r.settings)) &&
+    (r.learning === undefined || isLearningRecord(r.learning));
   if (!ok) throw new Error('Invalid transition plan record.');
   const {id, ...rest} = r;
   if (`tp-${fnv1a(canonical(rest))}` !== id) throw new Error('Transition plan record id does not match its content.');

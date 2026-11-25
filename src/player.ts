@@ -11,7 +11,9 @@ import {checkedRoute, planTransition, RecordedSource, requireAudio, WebAudioCloc
 import {isBeatmatchedRecipe, type AutomaticMixPlan, type LevelMatchPlan, type MixPlannerOptions, type MixRecipe} from './mix-planner.js';
 import {bindEchoReturn, unbindEchoReturn} from './mix-automation.js';
 import {setTransitionRecord} from './mix-transition.js';
-import type {TransitionPlanRecord} from '../web/transition-policy.js';
+import {tempoGapPolicy, type TransitionPlanRecord} from '../web/transition-policy.js';
+import {defaultPriorSnapshot, descriptorOfCandidate, descriptorOfChoice, drawChance, learnedMenuWeights, learnedRanking, learningRecord,
+  selectionFor, LEARNING_POLICY, type LearnedRanking, type LearningRecord, type PriorSnapshot, type SelectionKind} from '../web/engine-learning.js';
 import {browserMixPreparation, chooseSetTransition, MixAnalysisCache, prepareMixTransition,
   replanPreparedMix, renderSetBlend, gridAlignedAnalysis, transitionSignature, renderPlannedMix, prepareOutgoingLoop, nextBoundary, downbeatAt, setBarGrid,
   layeredRecipeKey, SET_WAIT_LIMIT_BARS, type MixPreparationRuntime, type RouteFreeRecipe, type SetBarGrid, type HandoverStructure,
@@ -784,6 +786,16 @@ export class SmallPlayer {
   private explore: {seed: number; next: number} | null = null;
 
   // ---------------------------------------------------------------------------------------
+  // Transition engine increment 6: learning (engine-learning@1). Active only once booth settings are applied.
+  // ---------------------------------------------------------------------------------------
+  private learning: {snapshot: PriorSnapshot; history: SelectionKind[]} = {snapshot: defaultPriorSnapshot(), history: []};
+  /** Applies a prior snapshot (em.transition-prior.v1); null returns the defaults. Used from the next handover on. */
+  setTransitionPriors(snapshot: PriorSnapshot | null): void { this.learning = {...this.learning, snapshot: snapshot ?? defaultPriorSnapshot()}; }
+  get transitionPriors(): PriorSnapshot { return this.learning.snapshot; }
+  /** Selection kinds of the handovers recorded this session, newest last (the explore cap's window). */
+  get learningHistory(): readonly SelectionKind[] { return [...this.learning.history]; }
+
+  // ---------------------------------------------------------------------------------------
   // Transition engine increment 3: pair search (pair-search@1)
   // ---------------------------------------------------------------------------------------
   private pairSearchMode: PairSearchMode = 'off';
@@ -1060,6 +1072,18 @@ export class SmallPlayer {
       if (job) { job.search!.halt(); job.abort.abort(); job.phase = 'halted'; }
       const ownerChoice = !!options.recipe && options.recipe !== 'auto' || !!options.choreography;
       const explore = this.explore ? {seed: this.explore.next} : null;
+      // Engine increment 6: the explore cap decides explore (priors ignored) or learned (bounded term) for this handover.
+      // Owner choices and players without booth settings keep the earlier behaviour and record no learning field.
+      const selection: SelectionKind | null = this.djSettings && !ownerChoice ? selectionFor(this.learning.history, this.djSettings.effective.learning, !!explore) : null;
+      const priors = this.learning.snapshot;
+      const learnedMenus = new Map<number, {keys: readonly string[]; chances: readonly number[]; terms: readonly number[]}>();
+      const menuLearner = selection === 'learned' ? (keys: readonly string[], weights: readonly number[],
+        choices: readonly Exclude<SetTransitionChoice, {kind: 'unavailable'}>[], seed: number, attempt: number) => {
+        const m = learnedMenuWeights(priors, choices.map((c, i) => descriptorOfChoice(keys[i]!, c)), weights, seed, attempt);
+        learnedMenus.set(attempt, {keys, chances: m.chances, terms: m.terms});
+        return {weights: m.weights, why: `Learning (${LEARNING_POLICY.version}, prior ${priors.hash}, ${priors.source.ratings} rated plans): each menu weight moved by at most ±${Math.round(LEARNING_POLICY.bound * 100)}% by one seeded Thompson draw; listening NOT TESTED.`};
+      } : undefined;
+      let learnedL0: {ranked: readonly ScoredCandidate[]; ranking: LearnedRanking} | null = null;
       const engineLive = this.pairSearchMode === 'live' && !!job && !ownerChoice;
       const startA = () => {
         const task = this.analyses.analyze(outgoing.nativeRecording, this.mixRuntime, controller.signal, analysisStart);
@@ -1095,7 +1119,15 @@ export class SmallPlayer {
         const eligible = (c: ScoredCandidate): boolean => { const kept = search.preparedFor(c.spec.id); return !!kept && usable(kept); };
         if (this.pairSearchMode === 'shadow') shadow = pickChecked(search, {...window, explore, eligible});
         else {
-          const pick = pickChecked(search, {...window, explore, eligible});
+          const ctxJob = job.ctx!;
+          const learnAdjust = selection === 'learned' && explore ? (ranked: readonly ScoredCandidate[]): readonly number[] => {
+            const band = tempoGapPolicy(ctxJob.gridA.bpm, setBarGrid(ctxJob.toAsset, ctxJob.analysisB, rate).bpm, {beatConfident: true},
+              this.djSettings?.effective.maxStretch ?? 0.15).band;
+            const ranking = learnedRanking(priors, ranked.map(c => descriptorOfCandidate(c, band)), ranked.map(c => c.final ?? 0), explore.seed);
+            learnedL0 = {ranked, ranking};
+            return ranking.adjustments;
+          } : undefined;
+          const pick = pickChecked(search, learnAdjust ? {...window, explore: null, eligible, learnAdjust} : {...window, explore, eligible});
           if (pick) {
             const kept = search.preparedFor(pick.candidate.spec.id)!;
             choice = pick.menu ? {...kept.choice, menu: pick.menu} : kept.choice;
@@ -1145,7 +1177,8 @@ export class SmallPlayer {
           to: {asset: toAsset, analysis: analysisB, frames: toRecording.buffer.length,
             channels: allowBlend ? toRecording.buffer.numberOfChannels : Number.MAX_SAFE_INTEGER},
           sampleRate: rate, earliestFrame: earliestNative(), boundary: {bars: boundary.bars, anchorBar},
-          options: {...options, fromLevelGain: outgoing.levelGain}, exclude, ...(explore ? {explore} : {}), ...(lastRung ? {lastRung} : {}), ...this.plannerSettings()});
+          options: {...options, fromLevelGain: outgoing.levelGain}, exclude, ...(explore ? {explore} : {}), ...(lastRung ? {lastRung} : {}), ...this.plannerSettings(),
+          ...(menuLearner ? {menuLearner} : {})});
         // When every ordinary candidate is used up, the last rung is still tried before giving up.
         const chooseOrLastRung = (allowBlend: boolean, lastRung = false): SetTransitionChoice => {
           const picked = choose(allowBlend, lastRung);
@@ -1280,10 +1313,32 @@ export class SmallPlayer {
       const ladderWhy = this.pairSearchMode === 'off' ? [] : [`Ladder (${ENGINE_LADDER_VERSION}): ${RUNG_TEXT[rung]}; pair search ${this.pairSearchMode}` +
         `${engineRec.table ? ` (${engineRec.table.checkedPlans} checked plans, ${engineRec.table.rendered} rendered)` : ''}.`,
         ...(engineRec.shadow ? [`Shadow pair search would have chosen ${engineRec.shadow.candidate ? `${engineRec.shadow.candidate.key} (${engineRec.shadow.rung})` : 'nothing (no usable checked plan)'}; the existing path scheduled this one.`] : [])];
-      const chosenWithRung: typeof chosen = ladderWhy.length ? {...chosen, why: [...(chosen.why ?? []), ...ladderWhy]} : chosen;
+      // Engine increment 6: how this plan was selected, its chance and the prior snapshot in force.
+      let learningRec: LearningRecord | undefined;
+      if (selection) {
+        let desc = descriptorOfChoice(recipeKey, chosen);
+        if (engine) desc = {...desc, context: {...descriptorOfCandidate(engine.candidate, desc.context.band ?? null).context, ...desc.context}};
+        const menu = chosen.menu;
+        let kind: SelectionKind = 'auto', chance = 1, term: number | undefined;
+        const l0 = learnedL0 as {ranked: readonly ScoredCandidate[]; ranking: LearnedRanking} | null;
+        if (menu) {
+          const learned = learnedMenus.get(menu.attempt), i = learned ? learned.keys.indexOf(menu.chosen) : -1;
+          if (learned && i >= 0) { kind = 'learned'; chance = learned.chances[i]!; term = learned.terms[i]; }
+          else { kind = 'explore'; chance = drawChance(menu.alternatives.map(a => a.weight), menu.alternatives.findIndex(a => a.key === menu.chosen)); }
+        } else if (engine?.rung === 'L0' && l0) {
+          const i = l0.ranked.indexOf(engine.candidate);
+          if (i >= 0) { kind = 'learned'; chance = l0.ranking.chances[i]!; term = l0.ranking.terms[i]; }
+        }
+        learningRec = learningRecord({selection: kind, seed: kind === 'auto' ? null : explore?.seed ?? null, chance, snapshot: priors, descriptor: desc,
+          ...(term !== undefined ? {term} : {})});
+      }
+      const learnWhy = learningRec ? [`Selection (${LEARNING_POLICY.version}): ${learningRec.selection === 'explore' ? 'explore draw, priors ignored' : learningRec.selection === 'learned' ? `learned draw, bounded term ${learningRec.term ?? 0}` : 'deterministic Auto'}` +
+        ` (chance ${learningRec.chance}; at most ${LEARNING_POLICY.exploreCap.max} explore draw in ${LEARNING_POLICY.exploreCap.window} handovers${this.djSettings?.effective.learning ? '' : '; learning off'}; prior ${priors.hash}, ${priors.source.ratings} rated plans).`] : [];
+      const chosenWithRung: typeof chosen = ladderWhy.length || learnWhy.length ? {...chosen, why: [...(chosen.why ?? []), ...ladderWhy, ...learnWhy]} : chosen;
       const record = setTransitionRecord(chosenWithRung, {id: fromSet.asset.id, sha256: fromSet.asset.file.sha256},
         {id: toAsset.id, sha256: toAsset.file.sha256, frames: toRecording.buffer.length}, rate, explore ? 'explore' : options.recipe && options.recipe !== 'auto' ? 'manual' : 'auto', explore?.seed ?? null, engineRec,
-        this.djSettings ? ('allowListOverridden' in picked.plan && picked.plan.allowListOverridden ? {...this.djSettings.stamp, allowListOverridden: true} : this.djSettings.stamp) : undefined);
+        this.djSettings ? ('allowListOverridden' in picked.plan && picked.plan.allowListOverridden ? {...this.djSettings.stamp, allowListOverridden: true} : this.djSettings.stamp) : undefined,
+        learningRec);
       from.set = {...fromSet, bpm: plan.fromBpm, grid: chosen.fromGrid.source,
         motion: {at: effect.frame, sourceFrame: plan.fromExitFrame - plan.preRollFrames,
           ...('nativeRate' in plan && plan.nativeRate ? {rate: plan.nativeRate.outgoing} : {}),
@@ -1320,6 +1375,7 @@ export class SmallPlayer {
             entry: {seconds: plan.toEntryFrame / rate, fraction: plan.toEntryFrame / toRecording.buffer.length,
               rank: 'entry' in plan ? plan.entry?.rank ?? null : null}}}};
       if (explore && this.explore) this.explore = {...this.explore, next: (this.explore.next + 1) % 2 ** 31};
+      if (learningRec) this.learning = {...this.learning, history: [...this.learning.history, learningRec.selection].slice(-32)};
       this.lastFamily = familyOf(recipeKey);
       this.decisions.add({at: new Date().toISOString(), fromId: fromSet.asset.id, toId: toAsset.id, kind: 'decision',
         text: `${RUNG_TEXT[rung]}: ${recipeKey} at bar ${chosen.exitBar + 1}.`, engine: engineRec});
