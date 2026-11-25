@@ -35,6 +35,11 @@ export interface LadderWindow {
   readonly explore?: {readonly seed: number} | null;
   /** DJ booth explore level: weight per menu key (bold vs safe styles); absent = equal floor weights. */
   readonly exploreWeight?: (key: string) => number;
+  /**
+   * Engine increment 6 (engine-learning@1), used only without explore: absolute score adjustments for the checked plans
+   * (best first), each at most the learning bound of the score range. The plans were already checked; nothing is added.
+   */
+  readonly learnAdjust?: (ranked: readonly ScoredCandidate[]) => readonly number[];
   /** Extra eligibility (for example: prepared audio still bound to the same voice). */
   readonly eligible?: (candidate: ScoredCandidate) => boolean;
 }
@@ -60,6 +65,11 @@ export function pickChecked<P>(search: PairSearch<P>, w: LadderWindow): LadderPi
   }
   if (!best.length) return null;
   const ranked = best.sort((x, y) => (y.final ?? -Infinity) - (x.final ?? -Infinity) || x.spec.exit.bar - y.spec.exit.bar);
+  if (!w.explore && w.learnAdjust) {
+    const adjust = w.learnAdjust(ranked), key = new Map(ranked.map((c, i) => [c, (c.final ?? -Infinity) + (adjust[i] ?? 0)]));
+    const learned = [...ranked].sort((x, y) => key.get(y)! - key.get(x)! || x.spec.exit.bar - y.spec.exit.bar);
+    return {rung: 'L0', candidate: learned[0]!, alternatives: learned.slice(1, 4)};
+  }
   if (!w.explore) return {rung: 'L0', candidate: ranked[0]!, alternatives: ranked.slice(1, 4)};
   const perFamily: ScoredCandidate[] = [];
   for (const c of ranked) if (!perFamily.some(p => familyKey(p) === familyKey(c))) perFamily.push(c);

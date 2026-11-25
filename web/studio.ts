@@ -23,6 +23,7 @@ import type {TransitionPlanRecord} from './transition-policy.js';
 import {FEEDBACK_RATING_LABELS, FEEDBACK_TAG_LABELS, FEEDBACK_TAGS, isFeedbackRating, type FeedbackRating, type FeedbackTag} from './feedback-vocabulary.js';
 import {makeTransitionFeedback, type FeedbackDevice, type FeedbackMeasured} from './transition-feedback.js';
 import {FeedbackStore} from './transition-feedback-store.js';
+import {PriorsStore} from './transition-priors-store.js';
 import {DjSettingsStore} from './dj-settings-store.js';
 import {SettingsCard} from './dj-settings-ui.js';
 import {describeSnapshot, resolveDjSettings, summarizeSnapshot} from './dj-settings.js';
@@ -445,6 +446,8 @@ let lastSetMix = '';
 interface CompletedTransition {readonly plan: TransitionPlanRecord; readonly measured: FeedbackMeasured | null; readonly info: TransitionInfo | null; readonly sources?: PairSourceStamp}
 let lastCompleted: CompletedTransition | null = null;
 let feedbackStore: FeedbackStore | null = null;
+/** Engine increment 6: the learner's prior snapshot, read from the PC file through the relay (defaults without one). */
+let priorsStore: PriorsStore | null = null;
 /** DJ booth settings (set page only): the store holds them, the card edits them, `applySettings` hands them to the player. */
 let settingsStore: DjSettingsStore | null = null;
 let settingsCard: SettingsCard | null = null;
@@ -667,7 +670,7 @@ function rateLast(rating: FeedbackRating, tags: readonly string[], note: string,
   try { entry = makeTransitionFeedback({plan: target.plan, rating, tags, note, device, at: new Date().toISOString(), measured: target.measured,
     ...(target.sources ? {sources: target.sources} : {})}); }
   catch (error) { return refuse(`refused: ${error instanceof Error ? error.message : String(error)}`); }
-  const done = feedbackStore.rate(entry).then(outcome => `Rated "${rating}": ${label}. ${savedWording(outcome)}`,
+  const done = feedbackStore.rate(entry).then(outcome => { void priorsStore?.refresh(); return `Rated "${rating}": ${label}. ${savedWording(outcome)}`; },
     error => `Not saved: ${error instanceof Error ? error.message : String(error)}`).finally(() => { renderSet(); });
   return {ok: true, message: `rated ${rating}: ${label}`, done};
 }
@@ -698,7 +701,7 @@ function applySettings(): void {
   if (pairSearchSelect && pairSearchSelect.value !== effective.pairSearch) pairSearchSelect.value = effective.pairSearch;
   if (exploreBox && exploreBox.checked !== effective.explore.enabled) exploreBox.checked = effective.explore.enabled;
   if (!djPlayer) return;
-  try { djPlayer.setDjSettings(settings, urlPairSearch); applyExplore(); }
+  try { djPlayer.setDjSettings(settings, urlPairSearch); djPlayer.setTransitionPriors(priorsStore?.get() ?? null); applyExplore(); }
   catch (error) { djError.textContent = error instanceof Error ? error.message : String(error); }
 }
 function patchSettings(patch: Record<string, unknown>): void {
@@ -799,6 +802,11 @@ if (isSet) {
   applySettings();
   void settingsStore.sync();
   setInterval(() => { void settingsStore?.tick(); }, 3000);
+  // The relay rebuilds the snapshot after each rating; the player picks up a new one at its next handover.
+  priorsStore = new PriorsStore({endpoint: phoneToken ? `${phoneRelay}/api/dj/priors` : null, token: phoneToken,
+    onChange: snapshot => { try { djPlayer?.setTransitionPriors(snapshot); } catch { /* the next applySettings retries */ } }});
+  void priorsStore.refresh();
+  setInterval(() => { if (!document.hidden) void priorsStore?.refresh(); }, 15_000);
   if (sourcesActive) {
     sourcesStore = new DjSourcesStore({endpoint: `${phoneRelay}/api/dj/sources`, token: phoneToken, onChange: onSourcesChanged});
     const sourcesChanged = (ok: boolean): void => { if (!ok) onSourcesChanged(); };

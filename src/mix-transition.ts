@@ -17,6 +17,7 @@ import {chooseChoreography, ENTRY_POLICY as SET_ENTRY_POLICY, entrySkipCost as s
   type ExploreMenuRecord, RHYTHM_RECIPES} from '../web/transition-policy.js';
 import type {EngineRecord} from '../web/engine-journal.js';
 import {exploreWeight, type SettingsStamp, type TransitionSettings} from '../web/dj-settings.js';
+import type {LearningRecord} from '../web/learning-record.js';
 import {CHOREOGRAPHY_LIMITS, CHOREOGRAPHY_VERSION, type ChoreographyParams} from '../web/eq-choreography.js';
 import {choreographyEntryStyle, ENTRY_STYLES, exploreEntryStyles, LAYERED_ENTRY_LIMITS, layeredEntryAutomation, preferredEntryStyles, type EntryStyle, type LayeredBars, type LayeredEntryInfo} from '../web/layered-entry.js';
 import {labelSongStructure, labelText, MIX_STRUCTURE_VERSION, sectionAt, sectionEndingAt, sectionStartingAt, structuralCues, structurePairTerm, type SongStructure, type HandoverStructure, handoverSentence} from '../web/mix-structure.js';
@@ -832,6 +833,13 @@ export interface SetTransitionInput {
   readonly style?: TransitionStyle;
   /** DJ booth settings (allowed styles, max stretch, wait bars, explore level); absent = the DJ decides everything. */
   readonly settings?: TransitionSettings;
+  /**
+   * Engine increment 6 (engine-learning@1): re-weights one explore-menu draw from the rating priors. It gets the menu keys,
+   * the base weights and the planned choices, and returns new weights (each moved by at most the learning bound) plus an
+   * optional "why" line. Absent = the plain explore-menu draw. It cannot add candidates, and every pick is still pre-checked.
+   */
+  readonly menuLearner?: (keys: readonly string[], weights: readonly number[], choices: readonly Exclude<SetTransitionChoice, {kind: 'unavailable'}>[],
+    seed: number, attempt: number) => {readonly weights: readonly number[]; readonly why?: string};
   /** Longest choreography overlap the bounded render and pre-check allow (default 26 s). */
   readonly maxOverlapSeconds?: number;
   /**
@@ -1238,12 +1246,14 @@ function chooseSetTransitionWith(input: SetTransitionInput, fromStructure: SongS
     if (menu.length) {
       const seed = input.explore.seed, attempt = exclude.size;
       const level = input.settings?.exploreLevel;
-      const draw = exploreMenuDraw(seed, attempt, menu.map(m => m.key), level ? menu.map(m => exploreWeight(level, m.key)) : undefined);
+      const base = level ? menu.map(m => exploreWeight(level, m.key)) : undefined;
+      const learned = input.menuLearner?.(menu.map(m => m.key), base ?? menu.map(() => EXPLORE_MENU_POLICY.baseWeight), menu.map(m => m.choice), seed, attempt);
+      const draw = exploreMenuDraw(seed, attempt, menu.map(m => m.key), learned?.weights ?? base);
       const picked = menu[draw.index]!;
       const record: ExploreMenuRecord = {policy: EXPLORE_MENU_POLICY.version, seed, attempt, chosen: picked.key,
         alternatives: menu.slice(0, EXPLORE_MENU_POLICY.maxAlternatives).map((m, i) => ({key: m.key, weight: draw.weights[i]!}))};
       return {...picked.choice, menu: record, notes: [...new Set(picked.choice.notes)],
-        why: [...(picked.choice.why ?? []), `Explore menu (${EXPLORE_MENU_POLICY.version}, seed ${seed}, draw ${attempt + 1}): ${picked.key} drawn at random from ${menu.length} planned candidates (${menu.map(m => m.key).join(', ')}), ${level ? `explore level ${level} (bold styles weight ${exploreWeight(level, 'fallback-layered-entry/bass-first')}, safe styles ${exploreWeight(level, 'fallback-crossfade')})` : 'equal floor weights'}; listening NOT TESTED.`]};
+        why: [...(picked.choice.why ?? []), `Explore menu (${EXPLORE_MENU_POLICY.version}, seed ${seed}, draw ${attempt + 1}): ${picked.key} drawn at random from ${menu.length} planned candidates (${menu.map(m => m.key).join(', ')}), ${level ? `explore level ${level} (bold styles weight ${exploreWeight(level, 'fallback-layered-entry/bass-first')}, safe styles ${exploreWeight(level, 'fallback-crossfade')})` : 'equal floor weights'}; listening NOT TESTED.`, ...(learned?.why ? [learned.why] : [])]};
     }
   }
   if (input.explore && !owner && !input.lastRung && exclude.size >= EXPLORE_MENU_POLICY.maxDraws)
@@ -1358,7 +1368,8 @@ function candidateChoice(input: SetTransitionInput, c: SetCandidateInput, fromGr
 /** S21 versioned, replayable record of the exact plan scheduled (ratings attach to it). */
 export function setTransitionRecord(choice: Exclude<SetTransitionChoice, {kind: 'unavailable'}>,
   from: {readonly id: string; readonly sha256: string}, to: {readonly id: string; readonly sha256: string; readonly frames: number},
-  sampleRate: number, mode: 'auto' | 'explore' | 'manual', seed: number | null = null, engine?: EngineRecord, settings?: SettingsStamp): TransitionPlanRecord {
+  sampleRate: number, mode: 'auto' | 'explore' | 'manual', seed: number | null = null, engine?: EngineRecord, settings?: SettingsStamp,
+  learning?: LearningRecord): TransitionPlanRecord {
   const plan = choice.plan;
   const choreography = choice.kind === 'analyzed' ? plan.kind === 'mix' && 'choreography' in plan ? plan.choreography?.params ?? null : null : null;
   const meet = choice.kind === 'analyzed' && 'meet' in plan ? plan.meet ?? null : null;
@@ -1378,5 +1389,5 @@ export function setTransitionRecord(choice: Exclude<SetTransitionChoice, {kind: 
     sampleRate, tempo: {gap: choice.policy?.gap ?? Math.abs(plan.toBpm / plan.fromBpm - 1), band: choice.policy?.band ?? 'normal', meetBpm: meet?.bpm ?? null},
     recipe: plan.recipe as SetRecipe | RouteFreeRecipe, choreography, overlapBars,
     ...(entryStyle ? {entryStyle} : {}), ...(choice.menu ? {menu: choice.menu} : {}), ...(engine ? {engine} : {}), ...(settings ? {settings} : {}),
-    why: [...(choice.why ?? [])], rejected: [...(choice.rejected ?? [])]});
+    ...(learning ? {learning} : {}), why: [...(choice.why ?? [])], rejected: [...(choice.rejected ?? [])]});
 }
