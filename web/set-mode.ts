@@ -6,6 +6,7 @@
 import type {MixSnapshot} from '../src/player.js';
 import {handoverSentence} from './mix-structure.js';
 import {ENTRY_STYLE_LABELS, entryStyleSentence, layeredKeyLabel} from './layered-entry.js';
+import {BRIDGE_LABELS} from './tempo-bridges.js';
 
 /** Bars per automatic move. */
 export const AUTO_BARS = [16, 32, 64] as const;
@@ -93,6 +94,8 @@ const RECIPE_LABEL: Readonly<Record<string, string>> = {
   'fallback-filter-dissolve': 'Filter dissolve (not beatmatched)', 'fallback-tone-dissolve': 'Tone dissolve (not beatmatched)',
   // Owner decisions 2026-11-16 (layered-entry@1): band-wise entries replace the automatic cut.
   'fallback-layered-entry': 'Layered entry (not beatmatched)', 'layered-entry': 'Layered entry (shortest, not beatmatched)',
+  // Engine increment 7 (tempo-bridge@1).
+  ...BRIDGE_LABELS,
 };
 export function recipeLabel(recipe: string): string { return RECIPE_LABEL[recipe] ?? layeredKeyLabel(recipe) ?? recipe; }
 /** Owner decisions 2026-11-16: the recorded entry style as a label and a plain sentence ('' when none). */

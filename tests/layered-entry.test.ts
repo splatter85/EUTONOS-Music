@@ -57,7 +57,7 @@ test('entry style by section, and the seeded explore permutation is deterministi
 });
 
 test('recipe-claims@2: a layered entry is judged on its claims; missing evidence fails', () => {
-  assert.equal(RECIPE_CLAIMS_VERSION, 'recipe-claims@2');
+  assert.equal(RECIPE_CLAIMS_VERSION, 'recipe-claims@3');
   assert.deepEqual(recipeClaims('layered-entry'), {beatLocked: false, loudness: 'dip', maxDipLu: LAYERED_ENTRY_LIMITS.maxDipLu, layered: true});
   assert.equal(routeFreeJudgedAs('fallback-layered-entry'), 'layered-entry');
   const m = (layered?: TransitionMeasurements['layered'], down = 1): TransitionMeasurements => ({truePeakDbtp: -6,

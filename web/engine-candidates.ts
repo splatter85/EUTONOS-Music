@@ -15,6 +15,7 @@ import {downbeatAt, barAtOrAfter, routeFreeLengths, type SetBarGrid} from '../sr
 import {ENTRY_STYLES, LAYERED_ENTRY_LIMITS} from './layered-entry.js';
 import {dualRampTempo, entrySkipCost, fnv1a, RHYTHM_RECIPES, tempoGapPolicy, type SetRecipe} from './transition-policy.js';
 import type {SongDossier, DossierSection} from './song-dossier.js';
+import {bridgeCandidateKeys} from './tempo-bridges.js';
 
 export const ENGINE_CANDIDATES_VERSION = 'engine-candidates@1' as const;
 export const CANDIDATE_LIMITS = Object.freeze({
@@ -193,6 +194,10 @@ export function generateCandidates(ctx: CandidateContext): CandidateSet {
         make('route-free', `fallback-layered-entry/${style}`, exit, entry, layeredLength, false);
         make('route-free', `fallback-layered-entry/${style}`, exit, entry, 2, true);
       }
+      // Engine increment 7: tempo bridges where the dossier bar evidence allows one (the planner re-checks the analysis).
+      for (const key of bridgeCandidateKeys(gap, from.dossier.analysisExtensions?.bars, to.dossier.analysisExtensions?.bars,
+        exit.frame / rate, (entry.frame ?? 0) / rate, ga.barFrames / rate, gb.barFrames / rate))
+        for (const bars of routeFreeLengths(key, ga.bpm, gb.bpm)) make('route-free', key, exit, entry, bars, false);
       if (ctx.allowCut) make('cut', 'fallback-cut', exit, entry, 0, false);
     }
   }

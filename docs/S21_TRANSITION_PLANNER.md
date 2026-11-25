@@ -732,6 +732,74 @@ Replay compares only historically recorded measurement fields; newly available c
 
 `npm run transitions:report -- --journal FILE` groups ratings by recorded ladder rung and engine confidence badge. An arm is the played recipe, including the style for layered entries. When the journal identifies final handovers, the rate for an arm is its number of distinct rated handover plan IDs divided by its number of distinct played plan IDs. Ratings alone cannot supply the denominator.
 
+## Tempo bridges and tails (engine increment 7)
+
+Status: built on branch `work/emf-s21-inc7-bridges`, Windows only, not merged. Engineering evidence only, on synthetic songs. Listening is NOT TESTED.
+
+**Idea.** A large tempo gap (17–42%) can be bridged without a hard cut. The DJ uses measured bars that make a bridge possible: a drum-less run, or a drum-heavy bar it can loop. Every bridge is a route-free candidate. It declares its own claims and is judged by the unchanged pre-check, with the same frozen true-peak ceiling. When its evidence is missing, the bridge refuses (`unavailable`). It never falls back to a cut, and the ladder's last rung is still the shortest layered entry.
+
+| Recipe key | What it does | Gap | Evidence it needs |
+|---|---|---|---|
+| `fallback-beatless-bridge` | An equal-power overlap over 8 (else 4) measured drum-less bars of A (from the exit) or B (from the entry). Only one song has a beat during the overlap. | 8–42% | `mix-bars@1`-style bar measurements: every overlap bar drum-less and audible (≥ −45 LUFS) |
+| `fallback-drum-loop-bridge` | A's last 2 (else 1) drum-heavy, harmony-light bars loop while their speed ramps to B's tempo. B enters on a loop downbeat and overlaps for 4 (else 2) B bars, with the bass swapped mid-overlap. | 17–42% | Bars with ≥ 3 kick onsets, ≥ 4 attacks and harmonic energy at or below the song median |
+| `fallback-reverb-tail` | A's last two beats feed a 300 Hz high-passed reverb wash (RT60 2.2 s, −9 dB wet). A's dry fades by the exit, where B enters. | ≥ 4% (the ladder only at 17–42%) | None, but it must sit ≥ 6 dB under B with ≤ 25% low-band share |
+| `fallback-echo-reset/b-beat` | The filtered echo reset with half-beat repeats and an 8-beat tail on **B's** beat. A's beat stays the existing echo reset. | ≥ 4% | None; explore menu and pair search only |
+
+**Speed limits.** The drum-loop's speed change is split between two parts. The native rate (pitch moves) stays within 0.8–1.25. WSOLA (pitch kept) stays within the existing 0.85–1.15. The loop refuses beyond 0.68× or 1.4375×. For example, 90 → 125 BPM (+38.9%) uses native 1.25 × WSOLA 1.111. The plan, the plan record, the pre-check validator and the renderer each check these limits.
+
+**Echo time.** The echo's timing (A's beat or B's beat) is an explore parameter. The plan carries it as `echoTime`, and the plan record carries it as `bridge.echoTime`. The deterministic ladder keeps A's beat.
+
+**Lead presence (`tempo-bridge@1`).** Each bridge estimates the lead over its overlap for both songs. Vocal spans are used first; otherwise the section vocal proxy from `mix-structure@1`. The estimate is a tier: `high`, `medium` or `low`. It is `absent` when neither source is present, which means unjudged, never a pass. A bridge whose two overlaps are both `high` refuses (lead over lead), and the pre-check fails it the same way.
+
+**Ladder and menu.**
+- In the deterministic ladder, the beatless and drum-loop bridges come after the structural layered entry and before the echo reset. The reverb tail comes after the dissolves and before the general layered entries. Bridges are tried only at gaps of 17–42%, and only when both songs' analyses are passed in.
+- All four keys join `EXPLORE_ROUTE_FREE_MENU`, the pair-search candidate generator (when the dossier bars allow it; the planner re-checks against the analysis) and the stage-1 model's family priors.
+- Pair search stays off by default.
+- Booth settings are unchanged. An active booth allow-list (from before this increment) does not list the bridge keys, so it excludes them.
+
+**Claims (`recipe-claims@3`, `bridge-claims@1`).** The three rendered bridges are judged as `beatless-bridge`, `drum-loop-bridge` and `reverb-tail`. Each is `{beatLocked: false, loudness: 'dip', maxDipLu: 6, bridge}`.
+- **Continuity:** at most 3 LU over the louder song, and at most a 6 LU dip under the quieter one. This is judged on the bridge render the way the layered entry is judged.
+- **Beatless:** at most 1.5 low-band onsets per bar on the drum-less side.
+- **Drum loop:** after B's entry, the kick-envelope lag is at most 25 ms and the correlation is at least 0.3. The rates must be inside their limits. B's beats are also judged by the existing beat-phase rule, against A's loop grid mapped through the speed ramp.
+- **Reverb tail:** the headroom and low-share limits in the table.
+- **Any kind:** missing bridge evidence fails, and so does lead over lead.
+- The B-beat echo keeps the echo reset's existing claims.
+
+**Rendering.** The drum loop and the reverb tail replace A's audio from the effect start with a deterministic render of A's source frames. The player builds the render with `prepareBridgeOutgoing` and plays it through the existing outgoing-loop path. The pre-check needs that actual render, the same as for a finite loop. A render above A's own peak allowance is refused, never limited. The allowance is A's native peak plus the WSOLA margin, and never 0 dBFS.
+
+**Plan record.** Bridge plans add an optional `bridge` field: `{version: 'tempo-bridge@1', kind, key, lead: {from, to}, side?, drumlessBars?, loopBars?, nativeRate?, stretch?, echoTime?}`. The validator rejects rates outside their limits and unknown keys. Records without the field still validate.
+
+**Measured render-and-check time.** This Windows PC, Node, 16 kHz synthetic songs, one run from the test suite:
+
+| Recipe | Time |
+|---|---|
+| Beatless | about 1.0 s |
+| Drum loop | about 0.8 s |
+| Reverb tail | about 0.35 s |
+| Drum loop: the player render plus the full inline pre-check | about 0.75 s |
+
+**Tests.** `tests/tempo-bridges.test.ts` builds original synthetic songs: A at 90 BPM with a 12-bar drum-less break, or 12 drum-heavy bars, and B at 125 BPM. It covers:
+- lead tiers;
+- rate limits;
+- the bar evidence;
+- each bridge passing its own claims through the evaluator;
+- the drum loop through the full inline pre-check with its actual render;
+- refusals (no evidence, gap out of range, lead over lead, exclusion, no inputs);
+- every bridge-claim failure;
+- true-peak refusal;
+- plan-record validation;
+- the explore menu and candidate keys.
+
+With neither a drum-less run nor a loopable bar, no bridge is offered. Golden replay rows were not added: the replay fixtures have no drum-less or drum-heavy sections, and replay does not yet rebuild a bridge's outgoing render.
+
+**Known limits.**
+- Windows only.
+- The bridge render runs on the main thread before the pre-check.
+- The lead estimate is a heuristic proxy unless vocal spans are present.
+- Booth allow-lists do not offer the bridges.
+- Explore gives each bridge key the menu's default weight.
+- Listening is NOT TESTED.
+
 ## DJ booth settings
 
 Status: built on branch `worktree-agent-a3617d6ec8aed19f5`, Windows only. Engineering evidence only; listening and a real phone are NOT TESTED.

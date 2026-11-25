@@ -44,7 +44,8 @@ scope.onmessage = event => {
       check(Number.isSafeInteger(length) && length > 0 &&
         length * Math.max(...request.streams.map(stream => stream.channels)) <= PRECHECK_LIMITS.renderSamples &&
         request.coverage.frames === length, 'Pre-check render allocation exceeds its budget.');
-      check(!names.includes('loop') || names.includes('prepared'), 'The finite loop needs its prepared B entry.');
+      // recipe-claims@3: a tempo bridge's outgoing render is the one loop stream allowed with native B.
+      check(!names.includes('loop') || names.includes('prepared') || !!request.spec.bridge?.outgoing, 'The finite loop needs its prepared B entry.');
       for (const stream of request.streams) audio.set(stream.name, {sampleRate: request.rate,
         channels: Array.from({length: stream.channels}, () => new Float32Array(stream.frames))});
       job = request;
@@ -69,7 +70,7 @@ scope.onmessage = event => {
       check(job && streamIndex === job.streams.length, 'Pre-check is missing PCM.');
       const prepared = audio.get('prepared'), loop = audio.get('loop');
       const result = evaluateTransition(audio.get('from')!, audio.get('to')!, job!.spec, job!.analysis,
-        prepared ? {audio: prepared, entryFrame: job!.preparedEntry!, ...(loop ? {outgoingLoop: loop} : {})} : undefined);
+        prepared ? {audio: prepared, entryFrame: job!.preparedEntry!, ...(loop ? {outgoingLoop: loop} : {})} : loop ? {outgoingLoop: loop} : undefined);
       finished = true; audio.clear();
       scope.postMessage({protocol: PRECHECK_PROTOCOL, ok: true, kind: 'complete', result});
     } else throw new Error('Unsupported pre-check request.');

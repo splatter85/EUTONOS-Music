@@ -14,6 +14,7 @@ import {setTransitionRecord} from './mix-transition.js';
 import {tempoGapPolicy, type TransitionPlanRecord} from '../web/transition-policy.js';
 import {defaultPriorSnapshot, descriptorOfCandidate, descriptorOfChoice, drawChance, learnedMenuWeights, learnedRanking, learningRecord,
   selectionFor, LEARNING_POLICY, type LearnedRanking, type LearningRecord, type PriorSnapshot, type SelectionKind} from '../web/engine-learning.js';
+import {prepareBridgeOutgoing} from '../web/tempo-bridges.js';
 import {browserMixPreparation, chooseSetTransition, MixAnalysisCache, prepareMixTransition,
   replanPreparedMix, renderSetBlend, gridAlignedAnalysis, transitionSignature, renderPlannedMix, prepareOutgoingLoop, nextBoundary, downbeatAt, setBarGrid,
   layeredRecipeKey, SET_WAIT_LIMIT_BARS, type MixPreparationRuntime, type RouteFreeRecipe, type SetBarGrid, type HandoverStructure,
@@ -940,6 +941,8 @@ export class SmallPlayer {
     try {
       prepared = await this.prepareSetIncoming(choice, toRecording, analysisA, analysisB, signal);
       if (prepared.plan.kind === 'mix') loopBuffer = await prepareOutgoingLoop(this.context, map.outgoing.nativeRecording, prepared.plan, map.outgoing.levelGain, signal, this.mixRuntime);
+      // Engine increment 7: a drum-loop bridge or reverb tail plays its deterministic outgoing render from A's effect.
+      else if (prepared.plan.bridge?.outgoing) loopBuffer = await prepareBridgeOutgoing(this.context, map.outgoing.nativeRecording, prepared.plan, map.outgoing.levelGain, signal);
     } catch (error) { return fail(error); }
     const at = map.atFor(prepared.plan), effect = at.frame - map.delayFor(prepared.plan) - prepared.plan.preRollFrames;
     if (effect < this.clock.currentFrame + this.leadFrames) return {status: 'unavailable', reason: 'The exit passed while the candidate was prepared.', renderMs: Math.round(nowMs() - t0)};
@@ -1215,9 +1218,11 @@ export class SmallPlayer {
           try {
             // A finite loop or (Part B) the dual tempo ramp's WSOLA outgoing render replaces A at its effect frame.
             if (prepared.plan.kind === 'mix') loopBuffer = await prepareOutgoingLoop(this.context, outgoing.nativeRecording, prepared.plan, outgoing.levelGain, controller.signal, this.mixRuntime);
+            // Engine increment 7: a drum-loop bridge or reverb tail plays its deterministic outgoing render from A's effect.
+            else if (prepared.plan.bridge?.outgoing) loopBuffer = await prepareBridgeOutgoing(this.context, outgoing.nativeRecording, prepared.plan, outgoing.levelGain, controller.signal);
           } catch (error) {
             if (!current()) throw error;
-            if (prepared.plan.kind === 'mix' && prepared.plan.outgoingStretch) {
+            if (prepared.plan.kind === 'mix' && prepared.plan.outgoingStretch || prepared.plan.kind === 'route-free' && prepared.plan.bridge) {
               // Part B: a refused outgoing ramp excludes that parameterisation; the next candidate is prepared.
               const failed = transitionSignature(prepared.plan, (choice as Exclude<SetTransitionChoice, {kind: 'unavailable'}>).exitBar);
               exclude.push(failed);

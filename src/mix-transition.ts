@@ -20,6 +20,8 @@ import {exploreWeight, type SettingsStamp, type TransitionSettings} from '../web
 import type {LearningRecord} from '../web/learning-record.js';
 import {CHOREOGRAPHY_LIMITS, CHOREOGRAPHY_VERSION, type ChoreographyParams} from '../web/eq-choreography.js';
 import {choreographyEntryStyle, ENTRY_STYLES, exploreEntryStyles, LAYERED_ENTRY_LIMITS, layeredEntryAutomation, preferredEntryStyles, type EntryStyle, type LayeredBars, type LayeredEntryInfo} from '../web/layered-entry.js';
+import {BRIDGE_KEYS, BRIDGE_MENU_KEYS, bridgeRecord, planBeatlessBridge, planDrumLoopBridge, planEchoTime, planReverbTail, TEMPO_BRIDGE_LIMITS,
+  type BridgeContext, type BridgeInputs, type BridgeOutcome, type BridgeRecipe, type EchoTime, type TempoBridgeInfo} from '../web/tempo-bridges.js';
 import {labelSongStructure, labelText, MIX_STRUCTURE_VERSION, sectionAt, sectionEndingAt, sectionStartingAt, structuralCues, structurePairTerm, type SongStructure, type HandoverStructure, handoverSentence} from '../web/mix-structure.js';
 export type {HandoverStructure} from '../web/mix-structure.js';
 export {handoverSentence} from '../web/mix-structure.js';
@@ -535,7 +537,7 @@ export const ROUTE_FREE_LIMITS = Object.freeze({
   equalTempoBars: 4, nearTempoBars: 1,
 });
 export type RouteFreeRecipe = 'fallback-crossfade' | 'fallback-echo-reset' | 'fallback-filter-dissolve' | 'fallback-tone-dissolve' |
-  'fallback-layered-entry' | 'fallback-cut';
+  'fallback-layered-entry' | 'fallback-cut' | BridgeRecipe;
 /**
  * S21 Part B tempo-agnostic dissolves (no beat-alignment claim: B stays native and is never stretched).
  * Bars per tempo gap; the longer length is tried first. Engineering starting points, not listening-qualified.
@@ -568,6 +570,12 @@ export interface RouteFreePlan {
    * planned from the full style list (never a cut). The planner records this in the plan's reasons.
    */
   readonly allowListOverridden?: boolean;
+  /** Engine increment 7 (tempo-bridge@1): the tempo bridge or B-beat echo this plan uses, when it is one. */
+  readonly bridge?: TempoBridgeInfo;
+  /** Drum-loop bridge: B enters this many output frames after A's effect starts at its exit downbeat (the loop's speed ramp). */
+  readonly entryDelayFrames?: number;
+  /** Echo reset timing; absent means A's beat (the existing echo reset). */
+  readonly echoTime?: EchoTime;
 }
 
 /** Equal-power (sin/cos) gain lanes with neutral filters, as 17-point linear segments. */
@@ -614,7 +622,7 @@ export function routeFreeSignature(recipe: string, bars: number, exitFrame: numb
 export const layeredRecipeKey = (style: EntryStyle): string => `fallback-layered-entry/${style}`;
 /** explore-menu@1 route-free entries: every passing style is on the menu (layered entries are an addition, not a replacement). */
 export const EXPLORE_ROUTE_FREE_MENU: readonly string[] = Object.freeze(['fallback-crossfade', 'fallback-echo-reset', 'fallback-filter-dissolve',
-  'fallback-tone-dissolve', ...ENTRY_STYLES.map(layeredRecipeKey)]);
+  'fallback-tone-dissolve', ...ENTRY_STYLES.map(layeredRecipeKey), ...BRIDGE_MENU_KEYS]);
 /**
  * Part B exclusion rule for route-free candidates. A bare recipe name still excludes the family (callers
  * and tests that pass names keep working). A parameter signature excludes that exact plan; the dissolves'
@@ -661,7 +669,9 @@ export function planRouteFreeTransition(from: {readonly grid: SetBarGrid; readon
      * DJ booth allowed styles (route-free recipe keys; absent = all). A style outside the list is never planned, except
      * that the last-rung layered entry falls back to every style when the list leaves nothing (flagged on the plan).
      */
-    readonly allowedKeys?: readonly string[]} = {}): RouteFreePlan | {readonly kind: 'unavailable'; readonly reason: string} {
+    readonly allowedKeys?: readonly string[];
+    /** Engine increment 7: both songs' analyses and structures, for the tempo bridges (absent = no bridge is planned). */
+    readonly bridge?: BridgeInputs} = {}): RouteFreePlan | {readonly kind: 'unavailable'; readonly reason: string} {
   const tempoChange = to.grid.bpm / from.grid.bpm, gap = Math.abs(tempoChange - 1);
   const entry = options.entryFrame ?? to.grid.downbeats[0]!;
   const exclude = options.exclude ?? [];
@@ -717,6 +727,23 @@ export function planRouteFreeTransition(from: {readonly grid: SetBarGrid; readon
     const full = tryLayered([2], true, `${why}; the allowed styles left no candidate, so every layered style was considered`, undefined, allStyles);
     return full ? {...full, allowListOverridden: true} : null;
   };
+  // Engine increment 7 (tempo-bridge@1): evidence-gated tempo bridges. Each refuses (never a cut) without its evidence.
+  const bridgeContext = (): BridgeContext => ({fromBpm: from.grid.bpm, fromBarFrames: from.grid.barFrames, toBpm: to.grid.bpm,
+    toBarFrames: to.grid.barFrames, exitFrame, entryFrame: entry, fromFrames: from.frames, toFrames: to.frames, sampleRate,
+    earliestFrame: options.earliestFrame ?? 0, inputs: options.bridge ?? null,
+    excluded: (key, bars) => routeFreeExcluded(exclude, key, bars, exitFrame)});
+  const tryBridge = (key: string, make: (c: BridgeContext) => BridgeOutcome): RouteFreePlan | null => {
+    if (!options.bridge) return null;
+    if (!allows(key)) { if (!options.only) skip(key, notAllowed); return null; }
+    if (!want(key)) return null;
+    const got = make(bridgeContext());
+    if (!got.ok) { skip(key, got.reason); return null; }
+    return done({...base, recipe: got.recipe, overlapFrames: got.overlapFrames, preRollFrames: got.preRollFrames, bars: got.bars,
+      automation: got.automation, bridge: got.info, ...(got.entryDelayFrames ? {entryDelayFrames: got.entryDelayFrames} : {}),
+      ...(got.info.echoTime ? {echoTime: got.info.echoTime} : {}),
+      reason: `Route-free ${got.what}; B at its own tempo (tempo change ${pct}). Not beatmatched${got.info.kind === 'drum-loop' ? ' until the loop locks to B' : ''}.`});
+  };
+  const ladderBridges = !!options.only || gap >= TEMPO_BRIDGE_LIMITS.ladderGap.min && gap <= TEMPO_BRIDGE_LIMITS.ladderGap.max;
   if (options.lastRung) {
     const last = lastRungWithOverride('last rung: shortest layered entry');
     return last ?? {kind: 'unavailable', reason: 'Song A has too little audio left for even the shortest layered entry at that bar.'};
@@ -748,6 +775,11 @@ export function planRouteFreeTransition(from: {readonly grid: SetBarGrid; readon
     const structural = tryLayered(nearLayered ? [8] : [4], false, options.layered.reason ?? 'section rule', true);
     if (structural) return structural;
   }
+  // Large tempo gaps (17-42%): a measured drum-less run or a loopable drum bar bridges the tempo before the generic echo.
+  if (ladderBridges) {
+    const bridged = tryBridge(BRIDGE_KEYS.beatless, planBeatlessBridge) ?? tryBridge(BRIDGE_KEYS.loop, planDrumLoopBridge);
+    if (bridged) return bridged;
+  }
   if (!allows('fallback-echo-reset')) skip('fallback-echo-reset', notAllowed);
   else if (!want('fallback-echo-reset')) { /* explore menu: another candidate */ }
   else if (!routeFreeExcluded(exclude, 'fallback-echo-reset', 0, exitFrame)) {
@@ -763,6 +795,11 @@ export function planRouteFreeTransition(from: {readonly grid: SetBarGrid; readon
     skip('fallback-echo-reset', start < (options.earliestFrame ?? 0) || start < 0 ? 'its two-beat pre-roll would start before the earliest audible frame'
       : 'too little audio left for the echo tail');
   } else skip('fallback-echo-reset', 'rejected earlier for this request');
+  // Echo time on B's beat: an explore parameter only (the deterministic ladder keeps A's beat).
+  if (options.only === BRIDGE_KEYS.echoB) {
+    const echoB = tryBridge(BRIDGE_KEYS.echoB, c => planEchoTime(c, 'b-beat'));
+    if (echoB) return echoB;
+  }
   // Part B: tempo-agnostic dissolves before any clean cut. B stays native; no beat alignment is claimed.
   const near = gap <= ROUTE_FREE_DISSOLVE.nearGap;
   const dissolves = [
@@ -785,6 +822,10 @@ export function planRouteFreeTransition(from: {readonly grid: SetBarGrid; readon
     skip(d.recipe, 'too little audio left for the dissolve');
   }
   if (options.stage === 'early') return {kind: 'unavailable', reason: 'Early stage: no crossfade, echo reset or dissolve left at that bar.'};
+  if (ladderBridges) {
+    const tail = tryBridge(BRIDGE_KEYS.reverb, planReverbTail);
+    if (tail) return tail;
+  }
   const anyLayered = tryLayered(nearLayered ? [8] : [4], false, options.layered?.reason ?? 'default style order');
   if (anyLayered) return anyLayered;
   // The ladder's last rung: the shortest layered entry (still pre-checked by the caller).
@@ -997,7 +1038,7 @@ export function transitionSignature(plan: AutomaticMixPlan | RouteFreePlan, exit
   if (plan.recipe === 'cut') return plan.recipe;
   // Part B (design review G3): a route-free plan is excluded by its parameters (recipe, length, exit frame),
   // not by its recipe name, so one FAIL no longer removes that recipe at every bar.
-  if (!('overlapBeats' in plan)) return routeFreeSignature(plan.layered ? layeredRecipeKey(plan.layered.style) : plan.recipe, plan.bars, plan.fromExitFrame);
+  if (!('overlapBeats' in plan)) return routeFreeSignature(plan.bridge?.key ?? (plan.layered ? layeredRecipeKey(plan.layered.style) : plan.recipe), plan.bars, plan.fromExitFrame);
   const c = plan.choreography?.params;
   return [plan.recipe, `bar${exitBar}`, `ov${c?.overlapBars ?? plan.overlapBeats / 4}`, c ? `${c.name}${c.gapBars ? `-gap${c.gapBars}` : ''}` : 'plain'].join(':');
 }
@@ -1190,6 +1231,7 @@ function chooseSetTransitionWith(input: SetTransitionInput, fromStructure: SongS
     return input.explore && exclude.size < EXPLORE_MENU_POLICY.maxDraws ? {styles: exploreEntryStyles(input.explore.seed, choice.styles), structural: choice.structural,
       reason: `${choice.reason}; explore seed ${input.explore.seed} ordered the styles`} : {...choice};
   };
+  const bridgeInputs: BridgeInputs = {from: {analysis: from.analysis, structure: fromStructure}, to: {analysis: to.analysis, structure: toStructure}};
   const tryRouteFree = (cut: boolean, only?: string): SetTransitionChoice | null => {
     // Earlier feasible bars first (more audio left in A), then up to two later bars: the echo needs its
     // pre-roll before the exit, which can leave the requested bar itself short of the earliest effect frame.
@@ -1207,7 +1249,7 @@ function chooseSetTransitionWith(input: SetTransitionInput, fromStructure: SongS
       const plan = planRouteFreeTransition({grid: fromGrid, frames: from.frames}, {grid: toGrid, frames: to.frames},
         frame, sampleRate, {...(entry !== undefined ? {entryFrame: entry} : {}), exclude: [...exclude], allowCut: cut, earliestFrame,
           layered: layeredFor(frame), ...(input.lastRung ? {lastRung: true} : {}), ...(only ? {only} : {}), ...(stage ? {stage} : {}),
-          ...(input.settings?.allowedRecipeKeys ? {allowedKeys: input.settings.allowedRecipeKeys} : {})});
+          ...(input.settings?.allowedRecipeKeys ? {allowedKeys: input.settings.allowedRecipeKeys} : {}), bridge: bridgeInputs});
       if (plan.kind === 'route-free') {
         const ownNotes: string[] = [], ownWhy: string[] = [];
         if (bar !== first.bar) ownNotes.push(quietExitBars.includes(bar) ? `Bar ${bar + 1} ends a quiet A section; the handover uses it.`
@@ -1280,6 +1322,9 @@ export function routeFreeLengths(recipe: string, fromBpm: number, toBpm: number)
   if (recipe === 'fallback-filter-dissolve') return near ? ROUTE_FREE_DISSOLVE.filterBars.near : ROUTE_FREE_DISSOLVE.filterBars.far;
   if (recipe === 'fallback-tone-dissolve') return near ? ROUTE_FREE_DISSOLVE.toneBars.near : ROUTE_FREE_DISSOLVE.toneBars.far;
   if (recipe.startsWith('fallback-layered-entry/')) return [gap <= LAYERED_ENTRY_LIMITS.nearGap ? 8 : 4];
+  // Engine increment 7: the beatless bridge's drum-less bars and the drum-loop bridge's overlap bars.
+  if (recipe === BRIDGE_KEYS.beatless) return TEMPO_BRIDGE_LIMITS.beatlessBars;
+  if (recipe === BRIDGE_KEYS.loop) return TEMPO_BRIDGE_LIMITS.loopOverlapBars;
   return [0];
 }
 
@@ -1356,9 +1401,10 @@ function candidateChoice(input: SetTransitionInput, c: SetCandidateInput, fromGr
   if (allowedKeys && !cut && !c.lastRung && !allowedKeys.includes(key)) return unavailable(`${key} is not in the allowed styles.`);
   const plan = planRouteFreeTransition({grid: fromGrid, frames: from.frames}, {grid: toGrid, frames: to.frames}, frame, sampleRate,
     {entryFrame: entry, exclude, allowCut: cut, earliestFrame, layered,
-      ...(cut ? {} : {only: key}), ...(c.lastRung ? {lastRung: true} : {}), ...(allowedKeys && !c.lastRung ? {allowedKeys} : {})});
+      ...(cut ? {} : {only: key}), ...(c.lastRung ? {lastRung: true} : {}), ...(allowedKeys && !c.lastRung ? {allowedKeys} : {}),
+      bridge: {from: {analysis: from.analysis, structure: fromStructure}, to: {analysis: to.analysis, structure: toStructure}}});
   if (plan.kind !== 'route-free') return unavailable(plan.reason);
-  const got = plan.layered ? layeredRecipeKey(plan.layered.style) : plan.recipe;
+  const got = plan.bridge?.key ?? (plan.layered ? layeredRecipeKey(plan.layered.style) : plan.recipe);
   if (got !== key || (c.bars !== null && c.bars !== undefined && plan.bars !== c.bars) || plan.fromExitFrame !== frame || !!plan.layered?.lastRung !== !!c.lastRung)
     return unavailable(`The planner returned ${got} (${plan.bars} bars), not the candidate.`);
   return {kind: 'route-free', plan, ...base,
@@ -1389,5 +1435,6 @@ export function setTransitionRecord(choice: Exclude<SetTransitionChoice, {kind: 
     sampleRate, tempo: {gap: choice.policy?.gap ?? Math.abs(plan.toBpm / plan.fromBpm - 1), band: choice.policy?.band ?? 'normal', meetBpm: meet?.bpm ?? null},
     recipe: plan.recipe as SetRecipe | RouteFreeRecipe, choreography, overlapBars,
     ...(entryStyle ? {entryStyle} : {}), ...(choice.menu ? {menu: choice.menu} : {}), ...(engine ? {engine} : {}), ...(settings ? {settings} : {}),
-    ...(learning ? {learning} : {}), why: [...(choice.why ?? [])], rejected: [...(choice.rejected ?? [])]});
+    ...(learning ? {learning} : {}), ...(plan.kind === 'route-free' && plan.bridge ? {bridge: bridgeRecord(plan.bridge)} : {}),
+    why: [...(choice.why ?? [])], rejected: [...(choice.rejected ?? [])]});
 }

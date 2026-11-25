@@ -26,7 +26,7 @@ export async function inlineMixPrecheck(request: PrecheckRequest, signal?: Abort
     }
     const prepared = input.get('prepared'), loop = input.get('loop');
     const raw = evaluateTransition(input.get('from')!, input.get('to')!, window.job.spec, window.job.analysis,
-      prepared ? {audio: prepared, entryFrame: window.job.preparedEntry!, ...(loop ? {outgoingLoop: loop} : {})} : undefined);
+      prepared ? {audio: prepared, entryFrame: window.job.preparedEntry!, ...(loop ? {outgoingLoop: loop} : {})} : loop ? {outgoingLoop: loop} : undefined);
     const source = prepared ? 'prepared' : window.job.spec.nativeRate?.incoming ? 'native-rate-model' : window.job.spec.tempoRatio === 1 ? 'native' : 'linear-resample';
     const evaluation = validatePrecheckEvaluation(JSON.parse(JSON.stringify(raw)), window.job.spec.recipe, {source, frames: window.job.coverage.frames});
     if (evaluation.bSource === 'linear-resample') throw new Error('The pre-check could not use the actual prepared entry.');
