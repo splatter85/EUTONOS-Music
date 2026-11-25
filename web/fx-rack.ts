@@ -124,12 +124,14 @@ export interface FxRackOptions {
   readonly reverbSeconds?: number;
 }
 
-interface SourceSends { readonly tap: AudioNode; readonly echo: Lane; readonly reverb: Lane; readonly nodes: AudioNode[]; }
+interface SourceSends { readonly tap: AudioNode; readonly slot: number; readonly echo: Lane; readonly reverb: Lane; readonly nodes: AudioNode[]; }
 interface RackGraph {
   readonly sum: GainNode; readonly trim: GainNode;
   readonly echoIn: GainNode; readonly delay: DelayNode; readonly loop: BiquadFilterNode; readonly feedback: GainNode;
   readonly echoWet: Lane; readonly convolver: ConvolverNode; readonly reverbWet: Lane; readonly oneShots: Lane;
-  readonly oneShotIn: GainNode;
+  readonly riserIn: GainNode; readonly impactIn: GainNode;
+  /** Fixed per-slot leaves of the binary send trees (see `pairTree`). */
+  readonly echoLeaves: readonly GainNode[]; readonly reverbLeaves: readonly GainNode[];
   readonly irFrames: number; readonly nodes: AudioNode[];
 }
 
@@ -194,6 +196,29 @@ export class FxRack {
     load.onFailure(reason => this.bypass(reason));
   }
 
+  /**
+   * Chromium sums the connections into one node input in an unspecified order (it varies between
+   * contexts), and float addition is not associative: three or more simultaneously non-zero inputs
+   * at one junction made identical renders differ by 1-2 float32 ULPs. Every rack junction is
+   * therefore a binary tree: no node input ever receives more than two connections, and a + b is
+   * exact-commutative. Returns `leaves` single-input gains feeding `target` through that tree.
+   */
+  private pairTree(own: <T extends AudioNode>(node: T) => T, leaves: number, target: AudioNode): GainNode[] {
+    const out = Array.from({length: leaves}, () => own(this.context.createGain()));
+    let level: GainNode[] = out;
+    while (level.length > 2) {
+      const next: GainNode[] = [];
+      for (let i = 0; i < level.length; i += 2) {
+        const join = own(this.context.createGain());
+        level[i]!.connect(join); level[i + 1]?.connect(join);
+        next.push(join);
+      }
+      level = next;
+    }
+    for (const node of level) node.connect(target);
+    return out;
+  }
+
   private buildGraph(options: FxRackOptions): RackGraph {
     const context = this.context, rate = context.sampleRate, nodes: AudioNode[] = [];
     const own = <T extends AudioNode>(node: T): T => { nodes.push(node); return node; };
@@ -202,6 +227,7 @@ export class FxRack {
     const echoIn = own(context.createGain()), delay = own(context.createDelay(FX_RACK_LIMITS.echoMaxDelaySeconds));
     const loop = own(context.createBiquadFilter()), feedback = own(context.createGain()), echoWetGain = own(context.createGain());
     loop.type = 'lowpass'; loop.frequency.value = Math.min(4500, rate * 0.45); feedback.gain.value = 0;
+    // The delay input sums exactly two connections: the send tree and the feedback loop.
     echoIn.connect(delay); delay.connect(loop); loop.connect(feedback); feedback.connect(delay); delay.connect(echoWetGain);
     const ir: FxBuffer = renderReverbImpulse({sampleRate: rate, seed: options.reverbSeed ?? 0x5222,
       seconds: Math.min(options.reverbSeconds ?? 2.5, FX_RACK_LIMITS.reverbMaxSeconds)});
@@ -210,10 +236,16 @@ export class FxRack {
     const convolver = own(context.createConvolver()), reverbWetGain = own(context.createGain());
     convolver.normalize = true; convolver.buffer = buffer;
     convolver.connect(reverbWetGain);
-    const oneShotGain = own(context.createGain());
-    echoWetGain.connect(sum); reverbWetGain.connect(sum); oneShotGain.connect(sum);
+    const echoLeaves = this.pairTree(own, FX_RACK_LIMITS.maxSources, echoIn);
+    const reverbLeaves = this.pairTree(own, FX_RACK_LIMITS.maxSources, convolver);
+    // Binary summing tree: (echo + reverb) + (riser + impact) -> sum -> trim.
+    const oneShotGain = own(context.createGain()), riserIn = own(context.createGain()), impactIn = own(context.createGain());
+    riserIn.connect(oneShotGain); impactIn.connect(oneShotGain);
+    const wetSum = own(context.createGain());
+    echoWetGain.connect(wetSum); reverbWetGain.connect(wetSum);
+    wetSum.connect(sum); oneShotGain.connect(sum);
     sum.connect(trim); trim.connect(this.input);
-    return {sum, trim, echoIn, delay, loop, feedback, convolver, irFrames: ir.frames, nodes, oneShotIn: oneShotGain,
+    return {sum, trim, echoIn, delay, loop, feedback, convolver, irFrames: ir.frames, nodes, riserIn, impactIn, echoLeaves, reverbLeaves,
       echoWet: new Lane(context, echoWetGain.gain, 0), reverbWet: new Lane(context, reverbWetGain.gain, 0),
       oneShots: new Lane(context, oneShotGain.gain, 1)};
   }
@@ -247,11 +279,14 @@ export class FxRack {
     if (this.sources.size >= FX_RACK_LIMITS.maxSources) return refuse('over-cap', `At most ${FX_RACK_LIMITS.maxSources} rack sources.`);
     if (!tap || tap.context !== this.context) return refuse('invalid', 'Source tap must use the rack context.');
     const graph = this.graph!, nodes: AudioNode[] = [];
+    const used = new Set([...this.sources.values()].map(s => s.slot));
+    const slot = graph.echoLeaves.findIndex((_, i) => !used.has(i));
+    if (slot < 0) return refuse('over-cap', `At most ${FX_RACK_LIMITS.maxSources} rack sources.`);
     try {
       const echo = this.context.createGain(), reverb = this.context.createGain();
       nodes.push(echo, reverb);
-      const sends: SourceSends = {tap, nodes, echo: new Lane(this.context, echo.gain, 0), reverb: new Lane(this.context, reverb.gain, 0)};
-      echo.connect(graph.echoIn); reverb.connect(graph.convolver);
+      const sends: SourceSends = {tap, slot, nodes, echo: new Lane(this.context, echo.gain, 0), reverb: new Lane(this.context, reverb.gain, 0)};
+      echo.connect(graph.echoLeaves[slot]!); reverb.connect(graph.reverbLeaves[slot]!);
       tap.connect(echo); tap.connect(reverb);
       this.sources.set(id, sends);
       return {status: 'connected'};
@@ -398,7 +433,7 @@ export class FxRack {
       let rendered: FxBuffer;
       try { rendered = renderNoiseRiser({sampleRate: rate, bpm: r.bpm, bars: r.bars as 2 | 4 | 8, seed: r.seed, peakDbfs: peak}); }
       catch (error) { return refuse('invalid', message(error)); }
-      const played = this.playOneShot(rendered, start); if (played) return played;
+      const played = this.playOneShot(rendered, start, this.graph!.riserIn); if (played) return played;
       this.riserStarts.push({start, window});
       this.lease('riser', r.owner, r.endFrame);
       return {status: 'prepared', slot: 'riser', owner: r.owner, atFrame: start, closeFrame: r.endFrame, endFrame: r.endFrame,
@@ -416,7 +451,7 @@ export class FxRack {
       let rendered: FxBuffer;
       try { rendered = renderImpact({sampleRate: rate, seed: r.seed, seconds, peakDbfs: peak}); }
       catch (error) { return refuse('invalid', message(error)); }
-      const played = this.playOneShot(rendered, r.atFrame); if (played) return played;
+      const played = this.playOneShot(rendered, r.atFrame, this.graph!.impactIn); if (played) return played;
       const endFrame = r.atFrame + rendered.frames;
       this.busy.set('impact', endFrame); this.lease('impact', r.owner, endFrame);
       return {status: 'prepared', slot: 'impact', owner: r.owner, atFrame: r.atFrame, closeFrame: endFrame, endFrame,
@@ -424,14 +459,14 @@ export class FxRack {
     } catch (error) { return refuse('native-failure', message(error)); }
   }
 
-  private playOneShot(rendered: FxBuffer, startFrame: number): RackRefusal | null {
-    const context = this.context, graph = this.graph!;
+  private playOneShot(rendered: FxBuffer, startFrame: number, input: AudioNode): RackRefusal | null {
+    const context = this.context;
     let source: AudioBufferSourceNode | null = null;
     try {
       const buffer = context.createBuffer(rendered.channels.length, rendered.frames, context.sampleRate);
       rendered.channels.forEach((channel, i) => buffer.copyToChannel(channel as Float32Array<ArrayBuffer>, i));
       source = context.createBufferSource(); source.buffer = buffer;
-      source.connect(graph.oneShotIn);
+      source.connect(input);
       const node = source;
       node.onended = () => { this.playing.delete(node); try { node.disconnect(); } catch { /* already */ } };
       source.start(startFrame / context.sampleRate);

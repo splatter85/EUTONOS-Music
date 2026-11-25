@@ -206,12 +206,12 @@ class BufferSource extends Node0 {
 class Ctx {
   currentTime = 0;
   readonly gains: Gain[] = []; readonly delays: Delay[] = []; readonly sources: BufferSource[] = [];
-  readonly biquads: Biquad[] = [];
+  readonly biquads: Biquad[] = []; readonly convolvers: Convolver[] = [];
   constructor(readonly sampleRate = RATE) {}
   createGain(): Gain { const g = new Gain(this); this.gains.push(g); return g; }
   createDelay(): Delay { const d = new Delay(this); this.delays.push(d); return d; }
   createBiquadFilter(): Biquad { const b = new Biquad(this); this.biquads.push(b); return b; }
-  createConvolver(): Convolver { return new Convolver(this); }
+  createConvolver(): Convolver { const c = new Convolver(this); this.convolvers.push(c); return c; }
   createBuffer(channels: number, length: number, sampleRate: number) {
     return {numberOfChannels: channels, length, sampleRate, copyToChannel: () => undefined};
   }
@@ -416,4 +416,17 @@ test('a native scheduling failure is a refusal, rolls back and leaves the rack u
   prepared(rack.echoThrow({source: 'deck-a', owner: 'you', atFrame: 48_000, beats: 2, bpm: 120, delayBeats: 0.5}));
   rack.release();
   refused(rack.impact({owner: 'you', atFrame: 200_000, seed: 1}), 'rack-disabled');
+});
+
+test('no rack junction sums more than two connections (Chromium sums inputs in an unspecified order)', async () => {
+  const {ctx, rack} = await readyRack();
+  for (const id of ['b', 'c', 'd']) assert.equal(rack.connectSource(id, nodeOf(new Node0(ctx))).status, 'connected');
+  const incoming = new Map<unknown, number>();
+  for (const node of [...ctx.gains, ...ctx.delays, ...ctx.biquads, ...ctx.convolvers]) {
+    for (const target of node.out) incoming.set(target, (incoming.get(target) ?? 0) + 1);
+  }
+  const worst = Math.max(...[...incoming.entries()].filter(([target]) => target !== rack.input).map(([, n]) => n));
+  assert.ok(worst <= 2, `a junction receives ${worst} connections`);
+  // preMaster (rack.input) gets exactly one rack connection (the trim); dry decks join it in 3b.
+  assert.equal(incoming.get(rack.input), 1);
 });
