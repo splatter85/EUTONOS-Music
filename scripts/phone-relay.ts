@@ -21,6 +21,7 @@ import {FeedbackFile, FeedbackFileError} from './transition-feedback-file.js';
 import {DossierFileError, SongDossierFile} from './song-dossier-file.js';
 import {isDossierId} from '../web/song-dossier.js';
 import {DjSettingsFile, DjSettingsFileError} from './dj-settings-file.js';
+import {HotCueFile, HotCueFileError} from './hot-cue-file.js';
 import {DjSources, SourcesError} from './dj-sources.js';
 import {isRateAction, parseTickPatch} from '../web/dj-sources.js';
 import {parseControlCommand, sanitizeDjStatus, type DjStatus, type RelayStatus,
@@ -44,6 +45,8 @@ export const LIMITS = {
   dossierBytes: 128 * 1024,
   /** One DJ booth settings write (a handful of small settings; the stored file is capped at 8 KiB). */
   settingsBytes: 4 * 1024,
+  /** One hot cue write (up to the whole 256 KiB store, which the file module caps itself). */
+  cuesBytes: 260 * 1024,
   /** One sources change (ticks, one folder path, one rating). */
   sourcesBytes: 4 * 1024,
   /** About two seconds of 256 kbit/s MP3, sent first to a new listener for fast start. */
@@ -210,6 +213,7 @@ export function createPhoneRelay(options: PhoneRelayOptions = {}): PhoneRelay {
   const feedbackFile = new FeedbackFile(options.feedbackRoot);
   const dossierFile = new SongDossierFile(options.dossierRoot ?? options.feedbackRoot);
   const settingsFile = new DjSettingsFile(options.settingsRoot ?? options.feedbackRoot);
+  const cueFile = new HotCueFile(options.settingsRoot ?? options.feedbackRoot);
   const sources = options.sources ?? new DjSources({...((options.sourcesRoot ?? options.feedbackRoot) !== undefined ? {root: (options.sourcesRoot ?? options.feedbackRoot)!} : {}), log});
   /** Time of the last phone-side request (status, live stream, control); DJ requests never set it. */
   let phoneSeenAt: number | null = null;
@@ -346,6 +350,30 @@ export function createPhoneRelay(options: PhoneRelayOptions = {}): PhoneRelay {
       const doc = await settingsFile.write(reset ? {} : parsed, new Date(now()), reset);
       json(response, 200, doc);
     } catch (error) { settingsError(response, error); }
+  }
+
+  function cuesError(response: ServerResponse, error: unknown): void {
+    if (error instanceof HotCueFileError) {
+      if (error.code === 'invalid') json(response, 400, {error: 'invalid-cues', detail: error.message.slice(0, 160)});
+      else {
+        fail(`hot cue store: ${error.message}`);
+        json(response, error.code === 'too-large' ? 413 : 409, {error: `cues-${error.code}`});
+      }
+    } else {
+      fail(`hot cue store failed: ${error instanceof Error ? error.message : String(error)}`);
+      json(response, 500, {error: 'cues-store-failed'});
+    }
+  }
+  /** GET returns the stored hot cues; a POST body `{songs}` merges per song, newest `updatedAt` wins. */
+  async function cuesRequest(request: IncomingMessage, response: ServerResponse): Promise<void> {
+    if (request.method === 'GET') {
+      try { json(response, 200, await cueFile.read()); } catch (error) { cuesError(response, error); }
+      return;
+    }
+    const body = await readBody(request, LIMITS.cuesBytes);
+    let parsed: unknown;
+    try { parsed = JSON.parse(body.toString('utf8')); } catch { json(response, 400, {error: 'invalid-json'}); return; }
+    try { json(response, 200, await cueFile.write(parsed, new Date(now()))); } catch (error) { cuesError(response, error); }
   }
 
   /** Refusals the owner can act on. Messages are fixed or built without paths; nothing private reaches the phone. */
@@ -494,6 +522,11 @@ export function createPhoneRelay(options: PhoneRelayOptions = {}): PhoneRelay {
     if (path === '/api/dj/settings') {
       if (request.method !== 'GET' && request.method !== 'POST') { response.setHeader('Allow', 'GET, POST, OPTIONS'); plain(response, 405, 'Method not allowed'); return; }
       await settingsRequest(request, response);
+      return;
+    }
+    if (path === '/api/dj/cues') {
+      if (request.method !== 'GET' && request.method !== 'POST') { response.setHeader('Allow', 'GET, POST, OPTIONS'); plain(response, 405, 'Method not allowed'); return; }
+      await cuesRequest(request, response);
       return;
     }
     if (path === '/api/dj/sources') {
@@ -700,7 +733,7 @@ export function createPhoneRelay(options: PhoneRelayOptions = {}): PhoneRelay {
     if (path === undefined) { plain(response, 404, 'Not found'); return; }
     const url = new URL(request.url ?? '/', 'http://relay.invalid');
     const handler = path.startsWith('/api/dj/')
-      ? (['/api/dj/ingest', '/api/dj/events', '/api/dj/status', '/api/dj/wanted', '/api/dj/rating', '/api/dj/ratings', '/api/dj/dossier', '/api/dj/dossiers', '/api/dj/settings', '/api/dj/sources'].includes(path) || path.startsWith('/api/dj/sources/pack/') ? handleDj(request, response, path, url) : Promise.resolve(plain(response, 404, 'Not found')))
+      ? (['/api/dj/ingest', '/api/dj/events', '/api/dj/status', '/api/dj/wanted', '/api/dj/rating', '/api/dj/ratings', '/api/dj/dossier', '/api/dj/dossiers', '/api/dj/settings', '/api/dj/cues', '/api/dj/sources'].includes(path) || path.startsWith('/api/dj/sources/pack/') ? handleDj(request, response, path, url) : Promise.resolve(plain(response, 404, 'Not found')))
       : isPhoneHost(request.headers.host, allowHosts)
         ? handlePhone(request, response, path)
         : Promise.resolve(plain(response, 400, 'Invalid host'));
