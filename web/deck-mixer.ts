@@ -18,7 +18,7 @@ const clamp = (v: number, min: number, max: number): number => Math.min(max, Mat
 const frameNow = (context: BaseAudioContext): number => Math.ceil(context.currentTime * context.sampleRate);
 
 /** Keeps a mathematical readback as well as native AudioParam scheduling, including slews. */
-class Lane {
+export class Lane {
   private automatic: {at: number; points: readonly MixAutomationPoint[]} | null = null;
   private manual: number | null = null;
   private slew: {at: number; end: number; from: number; to: number} | null = null;
@@ -269,6 +269,8 @@ export class DeckChannel implements MixAutomationOwner {
       filter: {owner: this.lanes.hp.owner, value: filterPosition(hp, lp, this.context.sampleRate)},
       highPassHz: hp, lowPassHz: lp, gain: this.lanes.gain.value(frame)};
   }
+  /** S22: the post-lifetime (post-fader) deck signal for an effect-rack send. Accessor only; it schedules nothing. */
+  postLifetimeTap(): AudioNode { return this.lifetime; }
   /** An observational tap only; display sampling never schedules music. */
   waveform(target: Float32Array<ArrayBuffer>): void {
     check(!this.released, 'Deck mixer is closed.');
