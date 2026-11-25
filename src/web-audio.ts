@@ -97,6 +97,29 @@ export interface RecordingOptions {
   readonly mixer?: MixAutomationOwner & {setLifetime(start: number, end: number): void; releaseSource(): void};
 }
 
+/** S22: one equal-power splice step count; each lane is a piecewise-linear cos/sin curve with exact end points. */
+export const SPLICE_STEPS = 8;
+/** Schedules complementary equal-power gains: `out` 1 -> 0 and `into` 0 -> 1 over `frames` from `at`. */
+export function scheduleEqualPowerSplice(out: AudioParam, into: AudioParam, at: number, frames: number, rate: number): void {
+  out.setValueAtTime(1, at / rate); into.setValueAtTime(0, at / rate);
+  for (let i = 1; i <= SPLICE_STEPS; i++) {
+    const u = i / SPLICE_STEPS, t = (at + frames * u) / rate;
+    out.linearRampToValueAtTime(i === SPLICE_STEPS ? 0 : Math.cos(u * Math.PI / 2), t);
+    into.linearRampToValueAtTime(i === SPLICE_STEPS ? 1 : Math.sin(u * Math.PI / 2), t);
+  }
+}
+/** S22: a playhead anchor: from `clock` on, the native recording plays at unity from `native`. */
+export interface SegmentBase {readonly clock: number; readonly native: number}
+interface SegmentState {
+  readonly at: number; readonly end: number; readonly native: number;
+  readonly rollback: {
+    readonly oldNode: AudioBufferSourceNode; readonly oldEnded: AudioBufferSourceNode['onended'];
+    readonly oldIn: GainNode | null; readonly outGain: GainNode; readonly createdOut: boolean;
+    readonly finish: number; readonly natural: number;
+    readonly previous: SegmentState | null;
+  };
+}
+
 /** One-shot recording implementation of the S01 shared source seam. */
 export class RecordedSource implements PlayableSource {
   readonly kind = 'recorded' as const;
@@ -127,6 +150,13 @@ export class RecordedSource implements PlayableSource {
   private readonly fadeIn: number;
   private readonly fadeOut: number;
   private readonly fixedLevelGain: number;
+  /** S22: a mapped mix entry gates its gain at prepared EOF; a playhead move re-places that gate. */
+  private eofGate = false;
+  /** S22 playhead moves: anchors in order, the current node's fade-in gain and the spliced-out node. */
+  private readonly bases: SegmentBase[] = [];
+  private segIn: GainNode | null = null;
+  private segSpent: {node: AudioBufferSourceNode; gain: GainNode} | null = null;
+  private segment: SegmentState | null = null;
 
   constructor(private readonly context: BaseAudioContext, readonly recording: DecodedRecording,
     private readonly destination: AudioNode, private readonly options: RecordingOptions = {}) {
@@ -252,6 +282,7 @@ export class RecordedSource implements PlayableSource {
       // endpoint; retain a two-quantum lifecycle guard for the nominal map's block error.
       if (!this.entryRate) this.gain!.gain.setValueAtTime(0,
         (at.frame + lifetime) / this.clock!.sampleRate);
+      this.eofGate = !this.entryRate;
       if (this.entryRate) this.scheduleRate(this.node!, this.entryRate, at.frame);
       this.node!.start(at.frame / this.clock!.sampleRate, entryOffsetFrames / this.clock!.sampleRate);
       entryStarted = true;
@@ -270,6 +301,7 @@ export class RecordedSource implements PlayableSource {
       try { if (nativeStarted) this.continuationNode!.stop(this.context.currentTime); } catch { /* release disconnects it */ }
       try { graph.restore(); } catch { /* caller releases the prepared source */ }
       try { this.gain!.gain.cancelScheduledValues(at.frame / this.clock!.sampleRate); } catch { /* preserve original error */ }
+      this.eofGate = false;
       throw error;
     }
     this.mixGraph = graph;
@@ -300,7 +332,9 @@ export class RecordedSource implements PlayableSource {
     requireAudio(!this.recording.processed && !this.entryRate && !this.mixGraph, 'Use mapped mix offsets for an opt-in processed/native-rate source.');
     this.checkStamp(at);
     requireAudio(Number.isSafeInteger(fadeOutFrames) && fadeOutFrames >= 0, 'Fades must use nonnegative integer output frames.');
-    const expected = this.start.at.frame + cueFrame(this.recording.asset, exitCueId, 'exit', this.clock!.sampleRate) - this.entryFrame;
+    const cue = cueFrame(this.recording.asset, exitCueId, 'exit', this.clock!.sampleRate);
+    const expected = this.bases.length ? this.clockFrameAtNative(cue) : this.start.at.frame + cue - this.entryFrame;
+    requireAudio(!this.segment || at.frame >= this.segment.end, 'An exit must wait for the playhead move to finish splicing.');
     requireAudio(at.frame === expected && at.frame >= this.start.at.frame, 'Transition must align to the selected exit cue.');
     requireAudio(at.frame + fadeOutFrames <= this.finishFrame, 'Transition fade exceeds decoded audio.');
     const when = at.frame / this.clock!.sampleRate, end = (at.frame + fadeOutFrames) / this.clock!.sampleRate;
@@ -325,9 +359,11 @@ export class RecordedSource implements PlayableSource {
       'A following mix exit must wait for the scheduled native join.');
     validateMixAutomation(automation, rate);
     requireAudio(!automation.echo || this.levelGain === 1, 'Echo master return requires unity fixed source gain.');
-    requireAudio(Number.isSafeInteger(sourceOffsetFrames) && sourceOffsetFrames >= this.entryFrame &&
-      at.frame === (this.entryRate ? this.clockFrameAtNative(sourceOffsetFrames) : this.start.at.frame + sourceOffsetFrames - this.entryFrame),
+    const base = this.bases.at(-1);
+    requireAudio(Number.isSafeInteger(sourceOffsetFrames) && sourceOffsetFrames >= (base ? base.native : this.entryFrame) &&
+      at.frame === (base || this.entryRate ? this.clockFrameAtNative(sourceOffsetFrames) : this.start.at.frame + sourceOffsetFrames - this.entryFrame),
     'Mix exit must align to the analyzed source offset.');
+    requireAudio(!this.segment || at.frame >= this.segment.end, 'A mix exit must wait for the playhead move to finish splicing.');
     if (extra.rate) validateNativeRate(extra.rate, rate);
     const consumed = extra.rate ? nativeRateInputAt(extra.rate, automation.durationFrames) : automation.durationFrames;
     requireAudio(extra.loopBuffer ? extra.loopBuffer.length === automation.durationFrames && extra.loopBuffer.sampleRate === rate &&
@@ -349,7 +385,7 @@ export class RecordedSource implements PlayableSource {
         this.loopSplice = {original, entry};
         entry.connect(this.gain!); loop.connect(entry);
       }
-      graph = createMixAutomationGraph(this.context, loop ?? this.node!, this.loopSplice?.entry ?? this.gain!, at.frame, automation, this.options.mixer);
+      graph = createMixAutomationGraph(this.context, loop ?? this.tail, this.loopSplice?.entry ?? this.gain!, at.frame, automation, this.options.mixer);
       if (extra.rate) {
         // A settled mix entry may have a unity-rate EOF gate beyond this exit's start.
         this.gain!.gain.cancelScheduledValues(this.naturalEndFrame / rate);
@@ -361,7 +397,7 @@ export class RecordedSource implements PlayableSource {
         // Complementary 20ms branches splice the continuing actual A into the finite loop.
         const splice = this.loopSplice!, end = (at.frame + Math.round(rate * 0.02)) / rate;
         splice.entry.gain.setValueAtTime(0, at.frame / rate); splice.entry.gain.linearRampToValueAtTime(1, end);
-        this.node!.disconnect(); this.node!.connect(splice.original); splice.original.connect(this.gain!);
+        this.tail.disconnect(); this.tail.connect(splice.original); splice.original.connect(this.gain!);
         splice.original.gain.setValueAtTime(1, at.frame / rate); splice.original.gain.linearRampToValueAtTime(0, end);
         this.node!.stop(end);
       } else this.node!.stop((at.frame + automation.durationFrames) / rate);
@@ -453,6 +489,7 @@ export class RecordedSource implements PlayableSource {
     this.continuationNode?.stop(when);
     this.finishingEntryNode?.stop(when);
     this.loopNode?.stop(when);
+    if (this.segment && at.frame < this.segment.end) this.segment.rollback.oldNode.stop(when);
     this.finishFrame = at.frame;
     this.phase = 'stopping';
     this.options.mixer?.setLifetime(this.start!.at.frame, this.finishFrame);
@@ -478,6 +515,12 @@ export class RecordedSource implements PlayableSource {
     }
     if (this.loopNode) { this.loopNode.onended = null; this.loopNode.stop(this.context.currentTime); this.loopNode.disconnect(); this.loopNode = null; }
     this.loopSplice?.original.disconnect(); this.loopSplice?.entry.disconnect(); this.loopSplice = null;
+    if (this.segSpent) {
+      const spent = this.segSpent; this.segSpent = null; spent.node.onended = null;
+      try { spent.node.stop(this.context.currentTime); } catch { /* already finished */ }
+      spent.node.disconnect(); spent.gain.disconnect();
+    }
+    this.segIn?.disconnect(); this.segIn = null; this.segment = null;
     this.mixGraph?.release(); this.mixGraph = null;
     this.entryGain?.disconnect(); this.entryGain = null;
     this.levelNode?.disconnect(); this.levelNode = null;
@@ -493,10 +536,14 @@ export class RecordedSource implements PlayableSource {
   get nativeRate(): NativeRateRamp | null { return this.entryRate ? {...this.entryRate} : null; }
   nativeFrameAtClock(clockFrame: number): number {
     requireAudio(this.start, 'A native map needs a scheduled start.');
+    const base = this.baseAt(clockFrame);
+    if (base) return base.native + clockFrame - base.clock;
     return this.entryFrame + Math.ceil(this.entryRate ? nativeRateInputAt(this.entryRate, clockFrame - this.start.at.frame) : clockFrame - this.start.at.frame);
   }
   clockFrameAtNative(nativeFrame: number): number {
     requireAudio(this.start, 'A native map needs a scheduled start.');
+    const base = this.bases.at(-1);
+    if (base) return base.clock + nativeFrame - base.native;
     return this.start.at.frame + Math.round(this.entryRate ? nativeRateOutputAt(this.entryRate, nativeFrame - this.entryFrame) : nativeFrame - this.entryFrame);
   }
   private scheduleRate(node: AudioBufferSourceNode, ramp: NativeRateRamp, at: number): void {
@@ -506,15 +553,154 @@ export class RecordedSource implements PlayableSource {
   private restoreLoopSplice(): void {
     if (!this.loopSplice) return;
     this.loopSplice.original.disconnect(); this.loopSplice.entry.disconnect(); this.loopSplice = null;
-    this.node!.disconnect(); this.node!.connect(this.gain!);
+    this.tail.disconnect(); this.tail.connect(this.gain!);
   }
-  /** Virtual frames: bounded processed entry followed by untouched native PCM. */
+  /** Virtual frames: bounded processed entry followed by untouched native PCM (native frames after a playhead move). */
   get playbackFrames(): number {
+    if (this.bases.length) return this.nativeRecording.buffer.length;
     const native = this.recording.continuation;
     return this.recording.buffer.length + (native ? native.buffer.length - native.sourceFrame : 0);
   }
   get nativeRecording(): DecodedRecording {
     return this.recording.continuation ? {asset: this.recording.asset, buffer: this.recording.continuation.buffer} : this.recording;
+  }
+
+  // -------------------------------------------------------------------------------------------
+  // S22 increment 1: playhead moves (beat jump) as transactional equal-power splices
+  // -------------------------------------------------------------------------------------------
+
+  /** The node feeding the source gain (a playhead move's fade-in gain once one has happened). */
+  private get tail(): AudioNode { return this.segIn ?? this.node!; }
+  /** Playhead anchors, oldest first (empty until a move is scheduled). */
+  get segmentBases(): readonly SegmentBase[] { return this.bases.map(b => ({...b})); }
+  private baseAt(clockFrame: number): SegmentBase | null {
+    for (let i = this.bases.length - 1; i >= 0; i--) if (clockFrame >= this.bases[i]!.clock) return this.bases[i]!;
+    return null;
+  }
+  /** Native frame playing at an audio-clock frame once the entry has reached native PCM (after a native join too). */
+  playheadNative(clockFrame: number): number {
+    requireAudio(this.start, 'A native map needs a scheduled start.');
+    const join = this.recording.continuation;
+    if (!this.baseAt(clockFrame) && join && this.continuationAt !== null && clockFrame >= this.continuationAt) {
+      return join.sourceFrame + clockFrame - this.continuationAt;
+    }
+    return this.nativeFrameAtClock(clockFrame);
+  }
+  /** The latest scheduled playhead move, if any: its fire frame, splice end and native target. */
+  get pendingSegment(): {readonly at: number; readonly end: number; readonly native: number} | null {
+    return this.segment ? {at: this.segment.at, end: this.segment.end, native: this.segment.native} : null;
+  }
+
+  /**
+   * Why this source cannot take a playhead move now, or null when it can: it must play the native recording at
+   * unity with a settled entry (no entry automation, rate ramp or processed audio left), no exit and no splice in
+   * progress. `ignoreExit` reports readiness as if a not-yet-audible exit were cancelled first.
+   */
+  segmentReadiness(now: number, ignoreExit = false): string | null {
+    if (this.phase !== 'scheduled' && this.phase !== 'stopping') return 'The deck is not playing.';
+    if (!this.start || now < this.start.at.frame) return 'The song has not started yet.';
+    if (this.transitionFrame !== null) {
+      if (now >= this.transitionFrame) return 'The handover is audible on this deck.';
+      if (!ignoreExit) return 'A handover exit is scheduled on this deck.';
+    } else if (this.phase === 'stopping') return 'The deck is stopping.';
+    else if (this.mixGraph || this.mixEntryEndFrame !== null) return 'The entry automation still owns this deck (the mix has not settled).';
+    if (this.continuationNode || this.finishingEntryNode || (this.continuationAt !== null && now < this.continuationAt)) {
+      return 'The processed entry has not reached the native recording yet.';
+    }
+    if (this.entryRate && !this.bases.length && now < this.start.at.frame + this.entryRate.frames + 256) return 'The entry speed ramp has not finished.';
+    if (this.node!.buffer !== this.nativeRecording.buffer || (this.recording.processed && !this.recording.continuation)) {
+      return 'This deck plays processed audio with no native join.';
+    }
+    if (this.segment && now < this.segment.end) return 'A playhead move is still splicing.';
+    if (now >= this.finishFrame) return 'The song has ended.';
+    return null;
+  }
+
+  /**
+   * Moves the playhead at `at` to `nativeFrame` of the native recording: a new buffer source on the same native
+   * buffer starts there while the playing node stops after `spliceFrames`, through complementary equal-power gains.
+   * Transactional: if any native call fails, everything is rolled back and the old node keeps playing unchanged.
+   */
+  scheduleSegment(at: ClockStamp, nativeFrame: number, spliceFrames = Math.round(0.01 * (this.clock?.sampleRate ?? 48000))): void {
+    this.checkStamp(at);
+    const now = this.clock!.currentFrame, rate = this.clock!.sampleRate;
+    const why = this.segmentReadiness(now);
+    requireAudio(why === null, why ?? '');
+    const native = this.nativeRecording.buffer;
+    requireAudio(Number.isSafeInteger(nativeFrame) && nativeFrame >= 0 && nativeFrame < native.length, 'The playhead target is outside the recording.');
+    requireAudio(Number.isSafeInteger(spliceFrames) && spliceFrames > 0, 'A splice needs a positive whole number of frames.');
+    requireAudio(at.frame + spliceFrames < this.finishFrame, 'The playhead move must finish before the song ends.');
+    const t = (frame: number): number => frame / rate;
+    const oldNode = this.node!, oldEnded = oldNode.onended, oldIn = this.segIn;
+    const finish = this.finishFrame, natural = this.naturalEndFrame;
+    const newFinish = at.frame + native.length - nativeFrame;
+    let next: AudioBufferSourceNode | null = null, inGain: GainNode | null = null, outGain: GainNode | null = null;
+    let createdOut = false, rewired = false, started = false;
+    try {
+      next = this.context.createBufferSource(); next.buffer = native;
+      inGain = this.context.createGain(); inGain.gain.value = 0;
+      if (oldIn) outGain = oldIn; else { outGain = this.context.createGain(); createdOut = true; }
+      scheduleEqualPowerSplice(outGain.gain, inGain.gain, at.frame, spliceFrames, rate);
+      if (this.eofGate) { this.gain!.gain.cancelScheduledValues(t(at.frame)); this.gain!.gain.setValueAtTime(0, t(newFinish)); }
+      next.connect(inGain); inGain.connect(this.gain!);
+      if (createdOut) { oldNode.disconnect(); rewired = true; oldNode.connect(outGain); outGain.connect(this.gain!); }
+      next.start(t(at.frame), t(nativeFrame)); started = true;
+      oldNode.stop(t(at.frame + spliceFrames));
+    } catch (error) {
+      // Roll back every native change; the old node keeps playing exactly as before.
+      try { if (started) next!.stop(this.context.currentTime); } catch { /* disconnected below */ }
+      try { next?.disconnect(); } catch { /* never connected */ }
+      try { inGain?.disconnect(); } catch { /* never connected */ }
+      if (rewired) { try { oldNode.disconnect(); oldNode.connect(this.gain!); } catch { /* preserve the scheduling error */ } }
+      if (createdOut) { try { outGain?.disconnect(); } catch { /* never connected */ } }
+      else if (outGain) { try { outGain.gain.cancelScheduledValues(t(at.frame)); } catch { /* preserve the scheduling error */ } }
+      if (this.eofGate) {
+        try { this.gain!.gain.cancelScheduledValues(t(at.frame)); this.gain!.gain.setValueAtTime(0, t(natural)); } catch { /* preserve the scheduling error */ }
+      }
+      throw error;
+    }
+    // Committed. The spliced-out node of the previous move has long finished: release it now.
+    if (this.segSpent) { const spent = this.segSpent; spent.node.onended = null; spent.node.disconnect(); spent.gain.disconnect(); }
+    oldNode.onended = () => { oldNode.disconnect(); };
+    const newNode = next!;
+    newNode.onended = () => {
+      newNode.disconnect();
+      if (this.node !== newNode || this.loopNode) return;
+      if (this.phase !== 'released') this.phase = 'ended';
+      this.gain?.disconnect(); this.levelNode?.disconnect();
+      this.mixGraph?.release(); this.mixGraph = null;
+      this.options.mixer?.releaseSource();
+    };
+    this.segment = {at: at.frame, end: at.frame + spliceFrames, native: nativeFrame,
+      rollback: {oldNode, oldEnded, oldIn, outGain: outGain!, createdOut, finish, natural, previous: this.segment}};
+    this.segSpent = {node: oldNode, gain: outGain!};
+    this.segIn = inGain; this.node = newNode;
+    this.bases.push({clock: at.frame, native: nativeFrame});
+    this.finishFrame = newFinish; this.naturalEndFrame = newFinish;
+    this.options.mixer?.setLifetime(this.start!.at.frame, this.finishFrame);
+  }
+
+  /** Cancels the latest playhead move before it fires (at least one render quantum ahead). Returns false when too late. */
+  cancelSegment(): boolean {
+    const seg = this.segment;
+    if (!seg || !this.clock || this.bases.at(-1)?.clock !== seg.at) return false;
+    this.checkGeneration();
+    if (this.clock.currentFrame + 128 >= seg.at || this.transitionFrame !== null) return false;
+    const r = seg.rollback, rate = this.clock.sampleRate, next = this.node!;
+    next.onended = null;
+    try { next.stop(this.context.currentTime); } catch { /* disconnected below */ }
+    next.disconnect(); this.segIn?.disconnect();
+    if (r.createdOut) { r.oldNode.disconnect(); r.oldNode.connect(this.gain!); r.outGain.disconnect(); }
+    else r.outGain.gain.cancelScheduledValues(seg.at / rate);
+    r.oldNode.onended = r.oldEnded;
+    // Web Audio applies the last stop(): the old node again plays to its own end.
+    r.oldNode.stop(r.natural / rate);
+    if (this.eofGate) { this.gain!.gain.cancelScheduledValues(seg.at / rate); this.gain!.gain.setValueAtTime(0, r.natural / rate); }
+    this.node = r.oldNode; this.segIn = r.oldIn; this.segSpent = null; this.segment = r.previous;
+    this.bases.pop();
+    this.finishFrame = r.finish; this.naturalEndFrame = r.natural;
+    this.options.mixer?.setLifetime(this.start!.at.frame, this.finishFrame);
+    return true;
   }
 
   private checkGeneration(): void {
