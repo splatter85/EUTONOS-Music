@@ -392,14 +392,16 @@ export class DjSources {
       if (!isTicked(doc.ticks, sourceId)) continue;
       for (const c of this.runs.get(sourceId)?.candidates ?? []) {
         const assetId = assetIdOf(c.sha256);
-        const override = c.takeId ? undefined : ratings[assetId];
-        if (override?.rating === 'dislike') continue; // never playable
+        const stored = ratings[assetId];
+        // A DJ-side dislike excludes the hash from every source, unless Studio itself re-offers the take it was recorded for.
+        if (stored?.rating === 'dislike' && !(stored.takeId && studioTakeIds.has(stored.takeId))) continue; // never playable
+        const override = c.takeId ? undefined : stored;
         const existing = songs.find(s => s.assetId === assetId);
         if (existing) {
           if (!existing.also.includes(c.sourceLabel) && existing.sourceLabel !== c.sourceLabel) (existing.also as string[]).push(c.sourceLabel);
           continue;
         }
-        const rating: SongRating = override ? override.rating : c.rating;
+        const rating: SongRating = override && override.rating !== 'dislike' ? override.rating : c.rating;
         songs.push({assetId, title: c.title, source: c.sourceId, sourceLabel: c.sourceLabel, rating, also: [], tempoSource: c.tempoSource,
           seconds: Math.round(c.pcm.frames / c.pcm.sample_rate * 10) / 10});
         byId.set(assetId, c);

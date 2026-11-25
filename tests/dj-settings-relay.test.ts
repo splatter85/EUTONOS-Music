@@ -255,8 +255,8 @@ test('store: Studio and phone stores share the PC file; the newest change wins a
   await phone.reset(); await studio.sync();
   assert.deepEqual(studio.get(), defaultDjSettings());
   // A store whose relay is unreachable keeps the change locally and pushes it on the next sync.
-  let down = true;
-  const flaky = new DjSettingsStore({endpoint: `${origin}/api/dj/settings`, token: TOKEN, storage: new Memory(), now: stamp(40),
+  let down = true; // real clock: the relay stamps its own saves with real time, so a pending edit must be newer than the relay copy
+  const flaky = new DjSettingsStore({endpoint: `${origin}/api/dj/settings`, token: TOKEN, storage: new Memory(),
     fetch: ((input: string, init?: RequestInit) => down ? Promise.reject(new Error('offline')) : studioFetch(input, init)) as typeof fetch});
   assert.equal(await flaky.update({waitBars: {mode: 'manual', value: 4}}), 'queued');
   assert.ok(flaky.pending && /Cannot reach the relay/.test(flaky.lastProblem));
@@ -298,9 +298,7 @@ for (const [label, localSecond, remoteSecond, dirty] of [
   ['newer pending local copy', 30, 10, true],
   ['newer relay copy than pending cache', 10, 30, true],
 ] as const) {
-  // sync() currently pushes any dirty copy, even when the relay timestamp is newer.
-  const todo = dirty && remoteSecond > localSecond ? 'Reconcile an older pending edit with a newer relay edit' : false;
-  test('updatedAt wins when syncing a ' + label, {todo}, async () => {
+  test('updatedAt wins when syncing a ' + label, async () => {
     const storage = new Memory();
     const cached = new DjSettingsStore({endpoint: null, storage, now: stamp(localSecond)});
     await cached.update({waitBars: {mode: 'manual', value: 4}});
@@ -323,3 +321,18 @@ for (const [label, localSecond, remoteSecond, dirty] of [
     assert.ok(store.isSaved && !store.pending);
   });
 }
+
+test('an equal updatedAt on a pending local copy is still pushed (documented tie behaviour)', async () => {
+  const storage = new Memory();
+  await new DjSettingsStore({endpoint: null, storage, now: stamp(20)}).update({waitBars: {mode: 'manual', value: 4}});
+  const methods: string[] = [];
+  let remote = {updatedAt: stamp(20)().toISOString(), rev: 1, settings: mergeDjSettings(defaultDjSettings(), {waitBars: {mode: 'manual', value: 0}})};
+  const store = new DjSettingsStore({endpoint: '/api/settings', storage, fetch: async (_url, init) => {
+    methods.push(init?.method ?? 'GET');
+    if (init?.method === 'POST') remote = {updatedAt: stamp(40)().toISOString(), rev: 2, settings: mergeDjSettings(defaultDjSettings(), JSON.parse(String(init.body)))};
+    return new Response(JSON.stringify(remote));
+  }});
+  await store.sync();
+  assert.deepEqual(methods, ['GET', 'POST']);
+  assert.equal(store.get().waitBars.value, 4);
+});
