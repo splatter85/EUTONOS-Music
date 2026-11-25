@@ -20,7 +20,7 @@ export interface HarmonicCompatibility {
 }
 /** `layered-entry` (owner decisions 2026-11-16): B native, brought in band by band (layered-entry@1); replaces the automatic cut. */
 export type MixRecipe = 'blend' | 'cut' | 'echo-out' | 'filter-sweep' | 'loudness-match' | 'tempo-ramp' | 'loop-extend' | 'brake' | 'meet-in-middle' | 'dual-ramp' |
-  'layered-entry';
+  'layered-entry' | 'beatless-bridge' | 'drum-loop-bridge' | 'reverb-tail';
 /** WSOLA-rendered B entries. S21 `meet-in-middle` also ramps A's native rate to the meeting tempo. */
 export const isBeatmatchedRecipe = (recipe: string): boolean => ['blend', 'filter-sweep', 'loudness-match', 'loop-extend', 'meet-in-middle', 'dual-ramp'].includes(recipe);
 export const MIX_OVERLAP_BEATS = Object.freeze([4, 8, 16, 32, 64, 128] as const);

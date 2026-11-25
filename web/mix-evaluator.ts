@@ -15,6 +15,8 @@ import {MIX_FILTER_Q_DB, MIX_SHELF_HZ, validateMixAutomation, type MixAutomation
 import {automaticMixCandidates, type AutomaticMixPlan, type MixPlannerOptions,
   isSmoothRecipe, type LevelMatchPlan, type MixRecipe} from '../src/mix-planner.js';
 import {checkLayeredLanes, leadBands, LAYERED_ENTRY_LIMITS, type EntryStyle, type LayeredEntryInfo} from './layered-entry.js';
+import {drumLoopInputAt, renderBridgeOutgoing, TEMPO_BRIDGE_LIMITS, type BridgeKind, type TempoBridgeInfo} from './tempo-bridges.js';
+import {judgeBridge, measureBridge, type BridgeMeasurements} from './bridge-claims.js';
 
 export const MIX_EVALUATOR_VERSION = 'transition-evaluator@1' as const;
 
@@ -72,20 +74,31 @@ export const MIX_EVALUATION_THRESHOLDS = Object.freeze({
  * at most LAYERED_ENTRY_LIMITS.maxDipLu, and `layered: true`, which judges what it promises: per-band order
  * (B's lead band(s) measurably first), the low-band masking proxy (never both songs' bass near full) and its
  * own lane rules. thresholds@1 and transition-safety@1 are unchanged and still apply in full.
+ *
+ * recipe-claims@3 (engine increment 7) adds three recipes and changes no existing judgement. `beatless-bridge`,
+ * `drum-loop-bridge` and `reverb-tail` (tempo-bridge@1, B native) claim no shared beat grid (the drum loop's B beats
+ * are judged against the loop's mapped grid), a loudness dip of at most TEMPO_BRIDGE_LIMITS.maxDipLu measured below the
+ * quieter native song and a rise over the louder one, and `bridge: kind`, which judges bridge-claims@1 (no beat over
+ * beat, the kick lock and rate bounds, a wash under B, no lead over lead). Missing evidence fails.
  */
-export const RECIPE_CLAIMS_VERSION = 'recipe-claims@2' as const;
+export const RECIPE_CLAIMS_VERSION = 'recipe-claims@3' as const;
 export interface RecipeClaims {
   readonly beatLocked: boolean; readonly loudness: 'crossfade' | 'dip';
   /** For a 'dip': the deepest drop below the interpolation the recipe declares; deeper still fails (a hole, not a dip). */
   readonly maxDipLu?: number;
   /** recipe-claims@2: a layered entry is judged on per-band order and the low-band masking proxy. */
   readonly layered?: true;
+  /** recipe-claims@3: a tempo bridge is judged on bridge-claims@1 for its kind. */
+  readonly bridge?: Exclude<BridgeKind, 'echo-time'>;
 }
 /** recipe-claims@1 declared dip bound for echo-type recipes (an engineering starting point, not calibrated). */
 export const RECIPE_CLAIM_LIMITS = Object.freeze({echoMaxDipLu: 6});
 export function recipeClaims(recipe: MixRecipe): RecipeClaims {
   if (recipe === 'echo-out') return {beatLocked: false, loudness: 'dip', maxDipLu: RECIPE_CLAIM_LIMITS.echoMaxDipLu};
   if (recipe === 'layered-entry') return {beatLocked: false, loudness: 'dip', maxDipLu: LAYERED_ENTRY_LIMITS.maxDipLu, layered: true};
+  if (recipe === 'beatless-bridge') return {beatLocked: false, loudness: 'dip', maxDipLu: TEMPO_BRIDGE_LIMITS.maxDipLu, bridge: 'beatless'};
+  if (recipe === 'drum-loop-bridge') return {beatLocked: false, loudness: 'dip', maxDipLu: TEMPO_BRIDGE_LIMITS.maxDipLu, bridge: 'drum-loop'};
+  if (recipe === 'reverb-tail') return {beatLocked: false, loudness: 'dip', maxDipLu: TEMPO_BRIDGE_LIMITS.maxDipLu, bridge: 'reverb-tail'};
   if (recipe === 'cut') return {beatLocked: false, loudness: 'crossfade'};
   return {beatLocked: true, loudness: 'crossfade'};
 }
@@ -149,6 +162,8 @@ export interface TransitionSpec {
   readonly outgoingStretch?: AutomaticMixPlan['outgoingStretch'];
   /** recipe-claims@2: the layered entry's style and lead phase (what its per-band claim is judged on). */
   readonly layered?: LayeredEntryInfo;
+  /** recipe-claims@3: the tempo bridge (tempo-bridge@1); its `outgoing` render replaces A from S. */
+  readonly bridge?: TempoBridgeInfo;
 }
 
 export interface TransitionRender {
@@ -165,7 +180,8 @@ export interface TransitionRender {
 }
 
 export type EvaluationMetric = 'automation' | 'truePeak' | 'loudness' | 'lowBuildUp' | 'beatPhase' |
-  'boundaryFlux' | 'sampleJump' | 'silenceGap' | 'stereoCorrelation' | 'layeredLead' | 'lowMasking' | 'layeredLanes';
+  'boundaryFlux' | 'sampleJump' | 'silenceGap' | 'stereoCorrelation' | 'layeredLead' | 'lowMasking' | 'layeredLanes' |
+  'bridgeEvidence' | 'bridgeBeatOverlap' | 'bridgeLock' | 'bridgeRate' | 'bridgeTail' | 'bridgeLead';
 export interface EvaluationFlag {
   readonly metric: EvaluationMetric; readonly level: 'warn' | 'fail';
   readonly value: number | null; readonly threshold: number | null; readonly note?: string;
@@ -190,6 +206,8 @@ export interface TransitionMeasurements {
   readonly safety?: SafetyMeasurements;
   /** recipe-claims@2: layered-entry measurements (present only when the spec carries a layered entry). */
   readonly layered?: LayeredMeasurements;
+  /** recipe-claims@3: bridge-claims@1 measurements (present only when the spec carries a tempo bridge). */
+  readonly bridge?: BridgeMeasurements;
 }
 export interface LayeredMeasurements {
   readonly style: EntryStyle;
@@ -359,9 +377,11 @@ function sampleAt(pcm: MixPcm, channel: number, frame: number): number {
  * Without `prepared`, a blend with tempo ratio != 1 places B by linear resampling, which also
  * shifts pitch (WSOLA would not); the render reports that as `bSource: 'linear-resample'`.
  */
-export function renderTransition(from: MixPcm, to: MixPcm, spec: TransitionSpec,
-  prepared?: {readonly audio: MixPcm; readonly entryFrame: number; readonly outgoingLoop?: MixPcm}): TransitionRender {
-  const rate = from.sampleRate;
+export type TransitionInputs = {readonly audio: MixPcm; readonly entryFrame: number; readonly outgoingLoop?: MixPcm} |
+  /** recipe-claims@3: a bridge's actual outgoing render with native B. */
+  {readonly audio?: undefined; readonly entryFrame?: undefined; readonly outgoingLoop: MixPcm};
+export function renderTransition(from: MixPcm, to: MixPcm, spec: TransitionSpec, inputs?: TransitionInputs): TransitionRender {
+  const rate = from.sampleRate, prepared = inputs?.audio ? inputs as {readonly audio: MixPcm; readonly entryFrame: number} : undefined;
   const gainA = spec.fixedGains ? spec.fixedGains.from : spec.levelMatch?.fromGain ?? 1;
   const gainB = spec.fixedGains ? spec.fixedGains.to : spec.levelMatch?.toGain ?? 1;
   if (![gainA, gainB].every(g => Number.isFinite(g) && g > 0 && g <= 4)) throw new Error('Invalid fixed evaluation level gain.');
@@ -398,14 +418,24 @@ export function renderTransition(from: MixPcm, to: MixPcm, spec: TransitionSpec,
   const channels = Math.max(from.channels.length, to.channels.length, (prepared?.audio.channels.length ?? 1));
   if (!Number.isSafeInteger(length) || length * channels > TIME_PITCH_LIMITS.maxSamples) throw new Error('Transition evaluation exceeds its bounded PCM budget.');
   const aFrame = (n: number) => spec.fromStartFrame + (spec.nativeRate && n >= S ? nativeRateInputAt(spec.nativeRate.outgoing, n - S) : n - S);
-  const loop = spec.loopExtension, stretch = spec.outgoingStretch, suppliedLoop = prepared?.outgoingLoop;
-  if (suppliedLoop !== undefined && !loop && !stretch) throw new Error('Unexpected prepared outgoing loop.');
+  const loop = spec.loopExtension, stretch = spec.outgoingStretch, suppliedLoop = inputs?.outgoingLoop;
+  const bridge = spec.bridge, bridgeOut = bridge?.outgoing;
+  if (bridge && bridge.kind !== recipeClaims(spec.recipe).bridge && !(bridge.kind === 'echo-time' && spec.recipe === 'echo-out')) {
+    throw new Error('The tempo bridge differs from its judged recipe.');
+  }
+  if (bridgeOut && (loop || stretch || spec.nativeRate || !Number.isSafeInteger(bridgeOut.sourceStartFrame) || bridgeOut.sourceStartFrame < 0 ||
+    !Number.isSafeInteger(bridgeOut.sourceFrames) || bridgeOut.sourceFrames < 1 || bridgeOut.sourceStartFrame + bridgeOut.sourceFrames > from.channels[0]!.length ||
+    bridgeOut.frames !== outgoingFrames || (bridge!.kind === 'drum-loop' ? !bridge!.loop || bridgeOut.sourceStartFrame + bridge!.loop.frames !== spec.fromStartFrame ||
+      bridge!.loop.rampFrames !== delay : delay !== 0 || bridgeOut.sourceStartFrame !== spec.fromStartFrame))) throw new Error('Invalid bounded tempo-bridge coordinates.');
+  if (suppliedLoop !== undefined && !loop && !stretch && !bridgeOut) throw new Error('Unexpected prepared outgoing loop.');
   if (stretch && (loop || spec.nativeRate || stretch.sourceStartFrame !== spec.fromStartFrame || !Number.isSafeInteger(stretch.inputFrames) ||
     stretch.inputFrames < 1 || stretch.sourceStartFrame + stretch.inputFrames > from.channels[0]!.length ||
     stretch.rampIn.rampFrames !== delay)) throw new Error('Invalid bounded outgoing tempo-ramp coordinates.');
   const stretchNative = stretch ? from.channels.map(c => c.subarray(stretch.sourceStartFrame, stretch.sourceStartFrame + stretch.inputFrames)) : null;
   // Part B: a supplied ramp is held to A's own peak (plus the WSOLA overlap margin); the true-peak metric still judges it.
-  const suppliedLimit = stretchNative ? outgoingStretchPeakLimit(stretchNative, gainA) : TIME_PITCH_LIMITS.peakCeiling;
+  const bridgeNative = bridgeOut ? from.channels.map(c => c.subarray(bridgeOut.sourceStartFrame, bridgeOut.sourceStartFrame + bridgeOut.sourceFrames)) : null;
+  const suppliedLimit = stretchNative ? outgoingStretchPeakLimit(stretchNative, gainA)
+    : bridgeNative ? outgoingStretchPeakLimit(bridgeNative, gainA) : TIME_PITCH_LIMITS.peakCeiling;
   if (suppliedLoop !== undefined) {
     if (!suppliedLoop || suppliedLoop.sampleRate !== rate || !Array.isArray(suppliedLoop.channels) ||
       ![1, 2].includes(suppliedLoop.channels.length) || suppliedLoop.channels.length !== from.channels.length ||
@@ -420,7 +450,8 @@ export function renderTransition(from: MixPcm, to: MixPcm, spec: TransitionSpec,
     c.subarray(loop.startFrame, loop.endFrame + spec.automation.incoming.durationFrames))}, loop.frames,
     spec.automation.incoming.durationFrames, loop.bars, gainA).audio : stretch ? suppliedLoop ?? {sampleRate: rate,
       channels: composeRampInStart(stretchNative!, renderTimePitch({sampleRate: rate, channels: stretchNative!},
-        {tempoRatio: stretch.tempoRatio, pitchSemitones: 0, rampIn: stretch.rampIn}), outgoingFrames)} : null;
+        {tempoRatio: stretch.tempoRatio, pitchSemitones: 0, rampIn: stretch.rampIn}), outgoingFrames)}
+    : bridgeOut ? suppliedLoop ?? {sampleRate: rate, channels: renderBridgeOutgoing({sampleRate: rate, channels: bridgeNative!}, bridge!, gainA)} : null;
   const aAt = (ch: number, n: number): number => {
     if (!loopAudio || n < S) return sampleAt(from, ch, aFrame(n));
     const k = n - S, fade = Math.round(rate * 0.02), weight = Math.min(1, k / fade);
@@ -519,6 +550,30 @@ function beatPhase(render: TransitionRender, spec: TransitionSpec,
     const errors = analysis.to.beatGrid.frames.map(g => render.T + (g - spec.toEntryFrame) / spec.tempoRatio)
       .filter(n => n >= render.T - 1 && n <= Math.min(render.E, grid[grid.length - 1]! + sharedPeriod / 2))
       .map(n => Math.min(...grid.map(g => Math.abs(g - n))) / sharedPeriod);
+    return errors.length ? {maxError: Math.max(...errors), meanError: errors.reduce((a, b) => a + b, 0) / errors.length,
+      beats: errors.length, judged: true} : unjudged('No B beat falls inside the compared window.');
+  }
+  if (spec.bridge?.kind === 'drum-loop' && spec.bridge.loop) {
+    // recipe-claims@3: A's grid inside the loop, unrolled and mapped through the loop's speed ramp; B is native
+    // from T, so every B beat in the overlap is compared with the mapped loop grid at B's beat period.
+    const l = spec.bridge.loop, toBpm = analysis.to.tempo.bpm;
+    if (toBpm === null) return unjudged('Both measured beat grids are required.');
+    const loopStart = spec.fromStartFrame - l.frames, bPeriod = 60 * rate / toBpm;
+    const inLoop = analysis.from.beatGrid.frames.filter(f => f >= loopStart - 1 && f < spec.fromStartFrame - 1).map(f => Math.max(0, f - loopStart));
+    if (!inLoop.length) return unjudged('No A beat falls inside the loop.');
+    const outputAt = (u: number) => { // inverse of the monotonic drumLoopInputAt, by bisection
+      let lo = 0, hi = render.E - render.S + bPeriod;
+      for (let i = 0; i < 50; i++) { const mid = (lo + hi) / 2; if (drumLoopInputAt(l, mid) < u) lo = mid; else hi = mid; }
+      return render.S + (lo + hi) / 2;
+    };
+    const grid: number[] = [];
+    for (let k = 0; k * l.frames <= l.inputFrames; k++) for (const b of inLoop) {
+      const n = outputAt(k * l.frames + b);
+      if (n >= render.T - bPeriod && n <= render.E + bPeriod) grid.push(n);
+    }
+    if (!grid.length) return unjudged('No loop beat falls inside the compared window.');
+    const errors = analysis.to.beatGrid.frames.map(g => render.T + (g - spec.toEntryFrame))
+      .filter(n => n >= render.T - 1 && n <= render.E).map(n => Math.min(...grid.map(g => Math.abs(g - n))) / bPeriod);
     return errors.length ? {maxError: Math.max(...errors), meanError: errors.reduce((a, b) => a + b, 0) / errors.length,
       beats: errors.length, judged: true} : unjudged('No B beat falls inside the compared window.');
   }
@@ -671,7 +726,8 @@ export function measureTransition(render: TransitionRender, spec: TransitionSpec
 
   const safety = measureSafety(render, spec, peak === null ? null : finite(peak));
   const layered = spec.layered ? measureLayered(render, spec, spec.layered) : undefined;
-  return {truePeakDbtp: peak === null ? null : finite(peak), safety, ...(layered ? {layered} : {}),
+  const bridge = spec.bridge && spec.bridge.kind !== 'echo-time' ? measureBridge(render, spec.bridge) : undefined;
+  return {truePeakDbtp: peak === null ? null : finite(peak), safety, ...(layered ? {layered} : {}), ...(bridge ? {bridge} : {}),
     loudness: {momentaryMaxUpLu: momentary.up, momentaryMaxDownLu: momentary.down,
       shortTermMaxUpLu: shortTerm.up, shortTermMaxDownLu: shortTerm.down},
     lowBuildUp: {maxDb: lowMax, band: lowBand},
@@ -816,23 +872,27 @@ export function judgeTransition(recipe: MixRecipe, m: TransitionMeasurements): O
   const downs = [m.loudness.momentaryMaxDownLu, m.loudness.shortTermMaxDownLu].filter((v): v is number => v !== null).map(v => -v);
   // recipe-claims@2: a layered entry's rise is judged against the louder native song (its continuity claim);
   // the rise over the straight-line interpolation is logged in `unclaimed`. Same thresholds@1 values.
-  const layeredRise = claims.layered && m.layered?.riseOverLouderLu !== undefined ? m.layered.riseOverLouderLu : undefined;
+  // recipe-claims@3: a tempo bridge makes the same continuity claim from its bridge-claims@1 measurements.
+  const continuity = claims.layered ? m.layered : claims.bridge ? m.bridge : undefined;
+  const layeredRise = continuity?.riseOverLouderLu !== undefined ? continuity.riseOverLouderLu : undefined;
   const loud = layeredRise !== undefined ? (layeredRise === null ? [] : [layeredRise]) : claims.loudness === 'dip' ? ups : [...ups, ...downs];
   if (layeredRise !== undefined) check('loudness', ups.length ? Math.max(...ups) : null, t.loudnessLu,
-    'rise over the A-to-B interpolation; logged only (a layered entry claims continuity against the louder song)', unclaimed);
+    claims.bridge ? 'rise over the A-to-B interpolation; logged only (a tempo bridge claims continuity against the louder song)'
+      : 'rise over the A-to-B interpolation; logged only (a layered entry claims continuity against the louder song)', unclaimed);
   check('loudness', loud.length ? Math.max(...loud) : null, t.loudnessLu, layeredRise !== undefined
-    ? 'largest rise over the louder native song (layered-entry continuity claim, recipe-claims@2)'
+    ? claims.bridge ? 'largest rise over the louder native song (tempo-bridge continuity claim, recipe-claims@3)'
+      : 'largest rise over the louder native song (layered-entry continuity claim, recipe-claims@2)'
     : claims.loudness === 'dip'
     ? 'largest rise over the A-to-B interpolation (a dip is this recipe\'s claim)' : 'largest deviation from the A-to-B interpolation, either direction');
   if (claims.loudness === 'dip') {
     const interpolationDip = downs.length ? Math.max(...downs) : null;
     check('loudness', interpolationDip, t.loudnessLu, 'dip below the A-to-B interpolation; thresholds@1 flag logged only (the recipe declares a dip)', unclaimed);
     // recipe-claims@2: a layered entry's dip is measured below the quieter native song (continuity envelope).
-    const layeredDip = claims.layered && m.layered?.dipUnderQuieterLu !== undefined ? m.layered.dipUnderQuieterLu : undefined;
+    const layeredDip = continuity?.dipUnderQuieterLu !== undefined ? continuity.dipUnderQuieterLu : undefined;
     const dip = layeredDip !== undefined ? layeredDip : interpolationDip;
     if (dip !== null && claims.maxDipLu !== undefined && dip > claims.maxDipLu) flags.push({metric: 'loudness', level: 'fail', value: dip,
       threshold: claims.maxDipLu, note: layeredDip !== undefined
-        ? `drop below the quieter native song deeper than the declared ${claims.maxDipLu} LU (recipe-claims@2)`
+        ? claims.bridge ? `drop below the quieter native song deeper than the declared ${claims.maxDipLu} LU (recipe-claims@3)` : `drop below the quieter native song deeper than the declared ${claims.maxDipLu} LU (recipe-claims@2)`
         : `dip deeper than the recipe's declared ${claims.maxDipLu} LU (recipe-claims@1)`});
   }
   check('lowBuildUp', m.lowBuildUp.maxDb, t.lowBuildUpDb, m.lowBuildUp.band ?? undefined);
@@ -853,6 +913,7 @@ export function judgeTransition(recipe: MixRecipe, m: TransitionMeasurements): O
         threshold: L.maskingMaxDb, note: 'both songs\' low bands near full level at the same time'});
     }
   }
+  if (claims.bridge) for (const f of judgeBridge(claims.bridge, m.bridge)) flags.push(f);
   if (m.stereoCorrelation !== null && m.stereoCorrelation < t.stereoCorrelation.warn) {
     flags.push({metric: 'stereoCorrelation', level: 'warn', value: m.stereoCorrelation, threshold: t.stereoCorrelation.warn});
   }
@@ -867,7 +928,7 @@ export function judgeTransition(recipe: MixRecipe, m: TransitionMeasurements): O
 /** Render, measure and judge one transition. An invalid automation is a failed evaluation, not a throw. */
 export function evaluateTransition(from: MixPcm, to: MixPcm, spec: TransitionSpec,
   analysis?: {readonly from: MixAnalysis; readonly to: MixAnalysis},
-  prepared?: {readonly audio: MixPcm; readonly entryFrame: number; readonly outgoingLoop?: MixPcm}): TransitionEvaluation {
+  prepared?: TransitionInputs): TransitionEvaluation {
   const base = {version: MIX_EVALUATOR_VERSION, thresholds: MIX_EVALUATION_THRESHOLDS.version, recipe: spec.recipe};
   try {
     validateMixAutomation(spec.automation.outgoing, from.sampleRate);

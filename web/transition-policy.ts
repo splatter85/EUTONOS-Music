@@ -12,6 +12,7 @@ import type {EntryStyle, LayeredEntryInfo} from './layered-entry.js';
 import {bassDropMinOverlap, CHOREOGRAPHY_LIMITS, CHOREOGRAPHY_VERSION, type ChoreographyName, type ChoreographyParams} from './eq-choreography.js';
 import {isEngineRecord, type EngineRecord} from './engine-journal.js';
 import {isSettingsStamp, type SettingsStamp} from './dj-settings.js';
+import {isBridgeRecord, type BridgeRecord} from './tempo-bridges.js';
 
 /**
  * @2 (S21 Part B) kept every @1 band edge and limit; it only added the pitch-preserving dual tempo ramp
@@ -309,7 +310,7 @@ export interface TransitionPlanRecord {
   readonly sampleRate: number;
   readonly tempo: {readonly gap: number; readonly band: TempoBand; readonly meetBpm: number | null};
   readonly recipe: SetRecipe | 'fallback-crossfade' | 'fallback-cut' | 'fallback-echo-reset' | 'fallback-filter-dissolve' | 'fallback-tone-dissolve' |
-    'fallback-layered-entry';
+    'fallback-layered-entry' | 'fallback-beatless-bridge' | 'fallback-drum-loop-bridge' | 'fallback-reverb-tail';
   readonly choreography: ChoreographyParams | null;
   /**
    * Owner decisions 2026-11-16: how B comes in by band. Optional and added compatibly: records made before
@@ -333,6 +334,11 @@ export interface TransitionPlanRecord {
    * like `entryStyle`: older records have none and keep their ids. Lets ratings be compared across settings.
    */
   readonly settings?: SettingsStamp;
+  /**
+   * Engine increment 7 (tempo-bridge@1): which tempo bridge, its parameters and the coarse lead tiers. Optional and
+   * compatible like `entryStyle`: older records have none and keep their ids. Ratings can be compared per bridge.
+   */
+  readonly bridge?: BridgeRecord;
   readonly why: readonly string[];
   readonly rejected: readonly {readonly recipe: string; readonly reason: string}[];
 }
@@ -414,7 +420,8 @@ export function validateTransitionPlanRecord(value: unknown): TransitionPlanReco
       r.menu.alternatives.length <= EXPLORE_MENU_POLICY.maxAlternatives && r.menu.alternatives.some(a => a.key === r.menu!.chosen) &&
       r.menu.alternatives.every(a => typeof a.key === 'string' && a.key.length <= 64 && Number.isFinite(a.weight) && a.weight > 0)) &&
     (r.engine === undefined || isEngineRecord(r.engine)) &&
-    (r.settings === undefined || isSettingsStamp(r.settings));
+    (r.settings === undefined || isSettingsStamp(r.settings)) &&
+    (r.bridge === undefined || isBridgeRecord(r.bridge));
   if (!ok) throw new Error('Invalid transition plan record.');
   const {id, ...rest} = r;
   if (`tp-${fnv1a(canonical(rest))}` !== id) throw new Error('Transition plan record id does not match its content.');

@@ -5,8 +5,9 @@ import type {RouteFreePlan} from '../src/mix-transition.js';
 import type {MixAnalysis, MixPcm} from '../src/mix-analysis.js';
 import {nativeRateInputAt, validateNativeRate} from '../src/time-pitch.js';
 import {validateMixAutomation} from '../src/mix-automation.js';
-import {MIX_EVALUATION_THRESHOLDS, MIX_EVALUATOR_VERSION, judgeSafety, judgeTransition, planTransitionSpec,
+import {MIX_EVALUATION_THRESHOLDS, MIX_EVALUATOR_VERSION, judgeSafety, judgeTransition, planTransitionSpec, recipeClaims,
   type TransitionSpec, type TransitionEvaluation} from './mix-evaluator.js';
+import {validBridgeMeasurements} from './bridge-claims.js';
 
 export const PRECHECK_PROTOCOL = 'live-mix-precheck@1';
 export const PRECHECK_LIMITS = Object.freeze({renderSamples: 4_000_000, inputSamples: 12_000_000,
@@ -76,8 +77,12 @@ function rebase(analysis: MixAnalysis, offset: number): MixAnalysis {
  * (B native, never stretched), so they are judged like echo-out too: B's entry beat only, and no smooth-blend
  * boundary-flux or bass-hole rule. Every other threshold (peaks, loudness, low-band rise, clicks, silence) applies.
  */
-export function routeFreeJudgedAs(recipe: string): 'cut' | 'echo-out' | 'blend' | 'layered-entry' {
+export function routeFreeJudgedAs(recipe: string): 'cut' | 'echo-out' | 'blend' | 'layered-entry' | 'beatless-bridge' | 'drum-loop-bridge' | 'reverb-tail' {
   if (recipe === 'fallback-layered-entry') return 'layered-entry'; // recipe-claims@2: judged on its per-band claims
+  // recipe-claims@3 (engine increment 7): each tempo bridge is judged on its own bridge-claims@1.
+  if (recipe === 'fallback-beatless-bridge') return 'beatless-bridge';
+  if (recipe === 'fallback-drum-loop-bridge') return 'drum-loop-bridge';
+  if (recipe === 'fallback-reverb-tail') return 'reverb-tail';
   return recipe === 'fallback-cut' ? 'cut' : ['fallback-echo-reset', 'fallback-filter-dissolve', 'fallback-tone-dissolve'].includes(recipe) ? 'echo-out' : 'blend';
 }
 
@@ -103,7 +108,9 @@ export function makePrecheckWindow(request: PrecheckRequest): PrecheckWindow {
     recipe: routeFreeJudgedAs(plan.recipe),
     fromStartFrame: plan.fromExitFrame - plan.preRollFrames,
     preRollFrames: plan.preRollFrames, toEntryFrame: plan.toEntryFrame, tempoRatio: 1, automation: plan.automation,
-    ...(plan.layered ? {layered: plan.layered} : {})
+    ...(plan.layered ? {layered: plan.layered} : {}),
+    ...(plan.entryDelayFrames ? {entryDelayFrames: plan.entryDelayFrames} : {}),
+    ...(plan.bridge && plan.bridge.kind !== 'echo-time' ? {bridge: plan.bridge} : {})
   } as TransitionSpec), fixedGains: {from: request.fromGain, to: toGain}};
   validateMixAutomation(original.automation.outgoing, rate); validateMixAutomation(original.automation.incoming, rate);
   check(integer(original.fromStartFrame) && original.fromStartFrame < from.buffer.length &&
@@ -121,8 +128,18 @@ export function makePrecheckWindow(request: PrecheckRequest): PrecheckWindow {
   const length = E + context, channels = Math.max(from.buffer.numberOfChannels, to.buffer.numberOfChannels, incoming.buffer.numberOfChannels);
   check(integer(length) && length * channels <= PRECHECK_LIMITS.renderSamples,
     'The selected transition exceeds the bounded live pre-check window.');
-  const loop = original.loopExtension, stretch = original.outgoingStretch;
-  check(!!(loop || stretch) === !!request.loopBuffer, 'The selected finite loop or outgoing tempo ramp needs its actual prepared PCM.');
+  const loop = original.loopExtension, stretch = original.outgoingStretch, bridgeOut = original.bridge?.outgoing;
+  check(!!(loop || stretch || bridgeOut) === !!request.loopBuffer, 'The selected finite loop, outgoing tempo ramp or tempo bridge needs its actual prepared PCM.');
+  check(!original.bridge || original.bridge.kind === recipeClaims(original.recipe).bridge, 'The tempo bridge differs from its judged recipe.');
+  if (bridgeOut) {
+    // recipe-claims@3: the bridge's actual outgoing render (drum loop or reverb tail) replaces A at S; B stays native.
+    check(!loop && !stretch && integer(bridgeOut.sourceStartFrame) && integer(bridgeOut.sourceFrames) && bridgeOut.sourceFrames > 0 &&
+      bridgeOut.sourceStartFrame + bridgeOut.sourceFrames <= from.buffer.length && bridgeOut.frames === original.automation.outgoing.durationFrames,
+    'Invalid selected tempo-bridge coordinates.');
+    checkBuffer(request.loopBuffer!, rate);
+    check(request.loopBuffer!.length === original.automation.outgoing.durationFrames &&
+      request.loopBuffer!.numberOfChannels === from.buffer.numberOfChannels, 'Prepared tempo-bridge dimensions differ.');
+  }
   if (stretch) {
     // Part B: the dual tempo ramp's outgoing WSOLA render replaces A at S, like a finite loop.
     check(!loop && integer(stretch.inputFrames) && stretch.inputFrames > 0 && stretch.sourceStartFrame === original.fromStartFrame &&
@@ -141,9 +158,10 @@ export function makePrecheckWindow(request: PrecheckRequest): PrecheckWindow {
   }
   const aLast = original.fromStartFrame + (original.nativeRate
     ? nativeRateInputAt(original.nativeRate.outgoing, length - 1 - S) : length - 1 - S);
-  const a = range(Math.min(original.fromStartFrame - S, loop?.startFrame ?? Infinity),
+  const a = range(Math.min(original.fromStartFrame - S, loop?.startFrame ?? Infinity, bridgeOut?.sourceStartFrame ?? Infinity),
     Math.max(aLast, loop ? loop.endFrame + original.automation.incoming.durationFrames - 1 : 0,
-      stretch ? stretch.sourceStartFrame + stretch.inputFrames - 1 : 0), from.buffer.length);
+      stretch ? stretch.sourceStartFrame + stretch.inputFrames - 1 : 0,
+      bridgeOut ? bridgeOut.sourceStartFrame + bridgeOut.sourceFrames - 1 : 0), from.buffer.length);
   const bInput = (k: number): number => original.toEntryFrame + (original.nativeRate?.incoming
     ? nativeRateInputAt(original.nativeRate.incoming, k) : k * original.tempoRatio);
   const b = range(bInput(-T), bInput(length - 1 - T), to.buffer.length);
@@ -155,7 +173,10 @@ export function makePrecheckWindow(request: PrecheckRequest): PrecheckWindow {
   const spec: TransitionSpec = {...original, fromStartFrame: original.fromStartFrame - a.start,
     toEntryFrame: original.toEntryFrame - b.start,
     ...(loop ? {loopExtension: {...loop, startFrame: loop.startFrame - a.start, endFrame: loop.endFrame - a.start}} : {}),
-    ...(stretch ? {outgoingStretch: {...stretch, sourceStartFrame: stretch.sourceStartFrame - a.start}} : {})};
+    ...(stretch ? {outgoingStretch: {...stretch, sourceStartFrame: stretch.sourceStartFrame - a.start}} : {}),
+    ...(original.bridge ? {bridge: {...original.bridge,
+      ...(original.bridge.loop ? {loop: {...original.bridge.loop, startFrame: original.bridge.loop.startFrame - a.start}} : {}),
+      ...(bridgeOut ? {outgoing: {...bridgeOut, sourceStartFrame: bridgeOut.sourceStartFrame - a.start}} : {})}} : {})};
   const streams: PrecheckStream[] = [{name: 'from', frames: a.end - a.start, channels: from.buffer.numberOfChannels},
     {name: 'to', frames: b.end - b.start, channels: to.buffer.numberOfChannels}];
   if (prepared) streams.push({name: 'prepared', frames: prepared.end - prepared.start, channels: incoming.buffer.numberOfChannels});
@@ -275,6 +296,9 @@ export function validatePrecheckEvaluation(value: unknown, recipe: TransitionSpe
         Number.isFinite(l.lowSumMinDb) && typeof l.leadFirst === 'boolean' && typeof l.lanesOk === 'boolean' && nullable(l.riseOverLouderLu) && nullable(l.dipUnderQuieterLu),
       'Pre-check layered-entry evidence is missing or invalid.');
     }
+    // recipe-claims@3: a tempo bridge must carry its bridge-claims@1 evidence (judged above through judgeTransition).
+    if (recipeClaims(recipe).bridge) check(validBridgeMeasurements(m.bridge) && m.bridge.kind === recipeClaims(recipe).bridge,
+      'Pre-check tempo-bridge evidence is missing or invalid.');
   }
   return evaluation;
 }

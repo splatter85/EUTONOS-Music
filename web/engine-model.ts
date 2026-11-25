@@ -32,18 +32,23 @@ const FAMILY_BASE: Readonly<Record<string, number>> = Object.freeze({
   'echo-out': 0.3, 'tempo-ramp': 0.25, 'brake': 0.15,
   'fallback-crossfade': 0.4, 'fallback-filter-dissolve': 0.35, 'fallback-tone-dissolve': 0.33, 'fallback-echo-reset': 0.3,
   'fallback-layered-entry': 0.35, 'fallback-cut': 0,
+  // Engine increment 7 (tempo-bridge@1): evidence-gated bridges for large gaps; the B-beat echo as the echo reset.
+  'fallback-beatless-bridge': 0.35, 'fallback-drum-loop-bridge': 0.32, 'fallback-reverb-tail': 0.28, 'fallback-echo-reset/b-beat': 0.3,
 });
 /** Share of each song's low band left sounding together during the overlap, by family (lane rules). */
 const LOW_SHARE: Readonly<Record<string, number>> = Object.freeze({
   'fallback-crossfade': 1, 'fallback-tone-dissolve': 0.5, 'fallback-filter-dissolve': 0.3, 'fallback-layered-entry': 0.2,
-  'fallback-echo-reset': 0.1, 'fallback-cut': 0, analyzed: 0.4});
+  'fallback-echo-reset': 0.1, 'fallback-cut': 0, analyzed: 0.4,
+  'fallback-beatless-bridge': 0.3, 'fallback-drum-loop-bridge': 0.3, 'fallback-reverb-tail': 0.05, 'fallback-echo-reset/b-beat': 0.1});
 const LEAD_SHARE: Readonly<Record<string, number>> = Object.freeze({
   'fallback-crossfade': 1, 'fallback-tone-dissolve': 0.5, 'fallback-filter-dissolve': 0.5, 'fallback-layered-entry': 0.4,
-  'fallback-echo-reset': 0.3, 'fallback-cut': 0, analyzed: 0.6});
+  'fallback-echo-reset': 0.3, 'fallback-cut': 0, analyzed: 0.6,
+  'fallback-beatless-bridge': 0.4, 'fallback-drum-loop-bridge': 0.2, 'fallback-reverb-tail': 0.3, 'fallback-echo-reset/b-beat': 0.3});
 /** How much harmony is sustained through the overlap, by family. */
 const SUSTAIN: Readonly<Record<string, number>> = Object.freeze({
   'fallback-crossfade': 1, 'fallback-tone-dissolve': 0.5, 'fallback-filter-dissolve': 0.5, 'fallback-layered-entry': 0.5,
-  'fallback-echo-reset': 0.2, 'fallback-cut': 0, analyzed: 1});
+  'fallback-echo-reset': 0.2, 'fallback-cut': 0, analyzed: 1,
+  'fallback-beatless-bridge': 0.6, 'fallback-drum-loop-bridge': 0.2, 'fallback-reverb-tail': 0.4, 'fallback-echo-reset/b-beat': 0.2});
 
 export interface ModelScore {
   readonly score: number;
