@@ -142,7 +142,8 @@ export class DjSettingsStore {
       const doc = await this.readDoc(response);
       if (!doc) { this.lastProblem = 'The PC settings were not readable.'; return; }
       this.lastProblem = '';
-      if (this.dirty || time(this.updatedAt) > time(doc.updatedAt)) { this.dirty = true; await this.push(); return; }
+      const remoteNewer = time(doc.updatedAt) > time(this.updatedAt);
+      if (!remoteNewer && (this.dirty || time(this.updatedAt) > time(doc.updatedAt))) { this.dirty = true; await this.push(); return; }
       const differs = doc.rev !== this.rev || doc.updatedAt !== this.updatedAt || JSON.stringify(doc.settings) !== JSON.stringify(this.settings);
       this.saved = true;
       if (differs) this.adopt(doc, true); else { this.persist(); this.changed(); }

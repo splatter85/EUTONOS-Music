@@ -738,9 +738,7 @@ test('an empty directory and an approved directory replaced by a file leave othe
   assert.deepEqual(changed.songs.map(s => s.title).sort(), ['one', 'two']);
 });
 
-// rebuildPool currently bypasses the local hash rating for Studio takes and re-admits the audio.
-test('a hash disliked in a folder stays out when a Studio source later supplies identical audio',
-  {todo: 'Apply the local dislike across duplicate sources'}, async t => {
+test('a hash disliked in a folder stays out when a Studio source later supplies identical audio', async t => {
   const {sources} = await service(t, fakeStudio([studioTake(1, 'love')]));
   await sources.setTicks({'studio-loved': false, 'studio-liked': false});
   const dir = await folderWith(t, {'one.wav': tone(1), 'two.wav': tone(2), 'three.wav': tone(3)});
@@ -752,4 +750,15 @@ test('a hash disliked in a folder stays out when a Studio source later supplies 
   assert.ok(!withStudio.songs.some(s => s.assetId === id), 'the disliked hash reappeared through the Studio source');
   assert.deepEqual(withStudio.disliked.map(s => s.assetId), [id]);
   await assert.rejects(sources.readAudio(id), (e: unknown) => e instanceof SourcesError && e.code === 'unknown-song');
+});
+
+test('a Studio dislike keeps identical folder audio out when the folder is added afterwards', async t => {
+  const takes = [studioTake(1, 'love'), studioTake(2, 'like'), studioTake(3, 'like')];
+  const {sources} = await service(t, fakeStudio(takes));
+  const id = (await refreshed(sources)).songs.find(s => s.title === 'Take 1')!.assetId;
+  await sources.rate(id, 'dislike');
+  const dir = await folderWith(t, {'copy.wav': tone(1), 'other.wav': tone(4)});
+  const view = await sources.addFolder(dir);
+  assert.ok(!view.songs.some(s => s.assetId === id), 'the disliked hash re-entered through the folder');
+  assert.ok(view.songs.some(s => s.title === 'other'));
 });
