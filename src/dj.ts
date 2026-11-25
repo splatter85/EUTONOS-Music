@@ -1,5 +1,5 @@
 import type {LoadedBrowserPack} from './browser-pack.js';
-import {ControlContract, type CommandReceipt, type ControlRequest, type ControlSnapshot} from './control.js';
+import {ControlContract, type CommandReceipt, type ControlRequest, type ControlSnapshot, type PerformAction} from './control.js';
 import {bridgeSeed, hybridPolicyForRoute, type HybridBridgeExit} from './hybrid-handoff.js';
 import {eligibleForPlayback} from './pack.js';
 import type {AudioAsset, MusicState, VersionRef} from './pack-types.js';
@@ -279,7 +279,73 @@ export class DeterministicDj {
         if (request.type === 'nextSong' && this.renderer.routeFree) this.armed = true;
         await this.select(request.commandId);
         break;
+      case 'perform':
+        await this.perform(request.commandId, request.action);
+        break;
     }
+  }
+
+  /**
+   * S22 increment 1: a manual performance action, arbitrated against the transition phase. A grid nudge never moves
+   * audio. A jump (or cancelling a prepared jump) moves the playhead: while a Next prepares, the preparation is
+   * invalidated and re-selected from the new playhead; while a handover is scheduled but not yet audible, it is
+   * cancelled, the move applied and the same armed Next re-planned (Auto's handled song stays handled, so there is
+   * no second Auto step). Once a handover prelude or mix is audible, playhead moves are refused on both decks.
+   */
+  private async perform(commandId: string, action: PerformAction): Promise<void> {
+    if (!this.renderer.routeFree) { this.outcome(commandId, 'rejected', 'Performance actions need a set.'); return; }
+    if (action.kind === 'nudge') {
+      const done = this.renderer.perform(action);
+      this.outcome(commandId, done.status === 'refused' ? 'blocked' : 'applied', done.reason);
+      return;
+    }
+    const playback = this.sync(), earliest = playback.mix?.earliestEffect;
+    const audible = this.transitionPlan?.phase === 'started' || this.bridgeEntered(playback) ||
+      playback.transition === 'mixing' || earliest !== undefined && earliest.engineGeneration === playback.engineGeneration &&
+      playback.currentFrame >= earliest.frame && playback.transition !== 'complete' && playback.transition !== 'none';
+    if (audible) {
+      const reason = 'A handover is audible; playhead moves are refused on both decks until it finishes.';
+      this.outcome(commandId, 'blocked', reason); this.renderer.notePerformRefusal(action, reason);
+      return;
+    }
+    // Check first, so a refused move never disturbs a prepared or scheduled Next.
+    const probe = this.renderer.perform(action, {dryRun: true, ignorePending: true});
+    if (probe.status === 'refused') { this.outcome(commandId, 'blocked', probe.reason); this.renderer.notePerformRefusal(action, probe.reason); return; }
+    const preparingId = this.preparing;
+    const scheduled = this.transitionPlan;
+    let replan: string | null = null;
+    if (preparingId) {
+      this.invalidatePreparation('A playhead move restarted the Next preparation.');
+      replan = preparingId;
+    } else if (scheduled) {
+      if (!this.cancelTransition('superseded', 'Re-planned after a playhead move.')) {
+        this.outcome(commandId, 'blocked', 'The handover crossed its start while the jump was checked; the jump was not applied.');
+        return;
+      }
+      // A queued entry whose handover was replaced is still queued.
+      if (scheduled.queueCommandId && this.control.snapshot().queue.some(q => q.commandId === scheduled.queueCommandId)) {
+        this.outcome(scheduled.queueCommandId, 'queued', 'Still queued; the handover is re-planned after a playhead move.', scheduled.source.id);
+      }
+      replan = scheduled.commandId;
+    } else if (this.renderer.snapshot().mix?.phase === 'preparing') this.renderer.cancelTransitionPreparation();
+    const done = this.renderer.perform(action);
+    const moved = done.status !== 'refused';
+    // The superseded preparation shares the command ID: let it unwind before the same Next is selected again.
+    if (preparingId) await this.selections.get(preparingId)?.catch(() => undefined);
+    if (replan === null || !this.armed) {
+      this.outcome(commandId, moved ? 'applied' : 'blocked', done.reason);
+      if (replan !== null && !this.armed) this.outcome(replan, 'cancelled', 'The playhead moved; Next was not armed, so nothing was re-planned.');
+      return;
+    }
+    // Re-select the same armed Next from the new playhead.
+    this.outcome(commandId, 'pending', `${done.reason} Re-planning the armed Next from the new playhead…`);
+    await this.select(replan);
+    this.sync();
+    const replanned = this.transitionPlan !== null && this.transitionPlan.commandId === replan;
+    const head = moved ? done.reason : `The move was refused (${done.reason}).`;
+    this.outcome(commandId, moved ? 'applied' : 'blocked', replanned
+      ? `${head} The armed Next was re-planned from the new playhead.`
+      : `${head} Re-planning the armed Next failed; the song keeps playing. Press Next to try again.`);
   }
 
   private async play(commandId: string, ownership: Promise<void>): Promise<void> {
@@ -325,7 +391,14 @@ export class DeterministicDj {
     }
   }
 
-  private async select(commandId: string): Promise<void> {
+  /** Running selections by command ID, so a re-selection with the same ID waits for the superseded run to unwind. */
+  private readonly selections = new Map<string, Promise<void>>();
+  private select(commandId: string): Promise<void> {
+    const task: Promise<void> = this.selectNow(commandId).finally(() => { if (this.selections.get(commandId) === task) this.selections.delete(commandId); });
+    this.selections.set(commandId, task);
+    return task;
+  }
+  private async selectNow(commandId: string): Promise<void> {
     this.invalidatePreparation('A newer request superseded selection preparation.');
     const epoch = this.selectionEpoch;
     this.preparing = commandId;

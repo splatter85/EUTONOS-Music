@@ -34,6 +34,10 @@ import {buildTable, PairSearch, PAIR_SEARCH_VERSION, type CheckOutcome, type Sco
 import {pickChecked, pickModelled, ENGINE_LADDER_VERSION, RUNG_TEXT, type LadderPick, type LadderRung, type LadderWindow} from '../web/engine-ladder.js';
 import {DecisionJournal, ENGINE_RECORD_VERSION, PAIR_SEARCH_MODES, type EngineCandidateRecord, type EngineRecord, type JournalEntry,
   type PairSearchMode} from '../web/engine-journal.js';
+import type {PerformAction} from './control.js';
+import {GRID_SOURCE_LABELS, nudgeStepFrames, resolveTransportGrid, TransportMap, type BeatPosition, type DossierGridHint,
+  type QuantizeUnit, type TransportGrid, type TransportGridSource} from '../web/transport-map.js';
+import {gridOffsetLimitFrames} from '../web/hot-cues.js';
 
 export type PlayerState = 'idle' | 'loading' | 'scheduled' | 'playing' | 'paused' | 'ended' | 'closed';
 /** S05 diagnostics. The phase comes from the audio clock, not from measured device output. */
@@ -128,6 +132,47 @@ export interface PlayerSnapshot {
   readonly contextState: string;
   readonly muted: boolean;
   readonly volume: number;
+  /** S22 increment 1 (set mode): requested / prepared / audible deck transport state. */
+  readonly performance: PerformanceSnapshot;
+}
+
+/** S22 increment 1: one prepared (scheduled, not yet audible) playhead move. */
+export interface PreparedMove {
+  readonly side: DeckId; readonly kind: 'jump'; readonly assetId: string;
+  /** Audio-clock frame where the new playhead starts and the 10 ms equal-power splice begins. */
+  readonly atFrame: number; readonly spliceEndFrame: number;
+  /** Native output-rate frames: what would have played at `atFrame`, and what plays instead. */
+  readonly fromNative: number; readonly toNative: number;
+  readonly beats: number; readonly quantize: QuantizeUnit; readonly gridSource: TransportGridSource;
+}
+export interface PerformRequested {
+  readonly action: PerformAction;
+  readonly status: 'prepared' | 'applied' | 'cancelled' | 'refused';
+  readonly reason: string;
+}
+export interface AudibleDeckTransport {
+  readonly side: DeckId; readonly assetId: string;
+  /** Native output-rate frame playing now. */
+  readonly nativeFrame: number;
+  /** Beat position on the deck's grid (nudge included). */
+  readonly beat: BeatPosition;
+  readonly gridSource: TransportGridSource; readonly gridLabel: string;
+  /** The per-song grid nudge in the audio FILE's own frames (as the hot cue store keeps it), and in milliseconds. */
+  readonly gridOffsetFileFrames: number; readonly gridOffsetMs: number;
+  /** Null when a beat jump can be scheduled now, else why not. */
+  readonly notReady: string | null;
+  readonly lastMove: PreparedMove | null;
+}
+/** Requested, prepared and audible performance state, kept distinct. */
+export interface PerformanceSnapshot {
+  readonly requested: PerformRequested | null;
+  readonly prepared: readonly PreparedMove[];
+  readonly audible: readonly AudibleDeckTransport[];
+}
+export interface PerformResult {
+  readonly status: PerformRequested['status'];
+  readonly reason: string;
+  readonly move?: PreparedMove;
 }
 
 export interface DeckView {
@@ -631,7 +676,7 @@ export class SmallPlayer {
       elapsedSeconds: first ? Math.max(0, Math.min(duration, (frame - first.start.at.frame) / this.clock.sampleRate)) : 0,
       durationSeconds: duration, currentFrame: frame, sampleRate: this.clock.sampleRate,
       engineGeneration: this.clock.engineGeneration, contextState: this.context.state,
-      muted: this.muted, volume: this.volume};
+      muted: this.muted, volume: this.volume, performance: this.performanceSnapshot(frame)};
   }
 
   /**
@@ -695,8 +740,12 @@ export class SmallPlayer {
       if (!voice || !set || !(voice.source instanceof RecordedSource)) return {side, assetId: null, title: 'Deck ' + side.toUpperCase(),
         positionSeconds: 0, durationSeconds: 0, bpm: null, grid: 'requested', speed: 1, pitchSemitones: 0,
         pitchMode: 'original', live: false, controls: controls[side]};
-      const pos = deckPositionAt({frame: snap.currentFrame, start: voice.start.at.frame, offset: set.offset,
-        nativeFrames: voice.source.nativeRecording.buffer.length, mapping: set.mapping, entryRate: voice.source.nativeRate,
+      // S22: after a playhead move the deck plays native PCM at unity from the latest anchor at or before now.
+      const base = [...voice.source.segmentBases].reverse().find(b => b.clock <= snap.currentFrame);
+      const nativeFrames = voice.source.nativeRecording.buffer.length;
+      const pos = base ? deckPositionAt({frame: snap.currentFrame, start: base.clock, offset: base.native, nativeFrames, mapping: null, entryRate: null,
+        ...(set.motion ? {motion: set.motion} : {})}) : deckPositionAt({frame: snap.currentFrame, start: voice.start.at.frame, offset: set.offset,
+        nativeFrames, mapping: set.mapping, entryRate: voice.source.nativeRate,
         ...(set.sourceStartFrame !== undefined ? {sourceStartFrame: set.sourceStartFrame} : {}),
         ...(set.nativeJoin ? {nativeJoin: set.nativeJoin} : {}), ...(set.motion ? {motion: set.motion} : {})});
       return {side, assetId: set.asset.id, title: set.asset.title, positionSeconds: pos.sourceFrame / snap.sampleRate,
@@ -706,6 +755,163 @@ export class SmallPlayer {
     };
     return {a: view('a'), b: view('b'), crossfader: controls.crossfader};
   }
+
+  // ---------------------------------------------------------------------------------------
+  // S22 increment 1: shared transport map, quantized beat jump and grid nudge (manual only)
+  // ---------------------------------------------------------------------------------------
+  private readonly perfMoves = new Map<DeckId, PreparedMove>();
+  private readonly perfLast = new Map<DeckId, PreparedMove>();
+  private perfRequested: PerformRequested | null = null;
+  private readonly dossierGrids = new Map<string, DossierGridHint>();
+  private readonly gridOffsets = new Map<string, number>();
+  private readonly gridCache = new Map<string, {analysis: MixAnalysis | null; dossier: DossierGridHint | undefined; offset: number; grid: TransportGrid}>();
+
+  /** A measured dossier grid for one song (by file SHA-256); null removes it. Used when no settled analysis exists. */
+  setDossierGrid(sha256: string, hint: DossierGridHint | null): void {
+    if (hint) this.dossierGrids.set(sha256, {bpm: hint.bpm, downbeatSeconds: [...hint.downbeatSeconds]});
+    else this.dossierGrids.delete(sha256);
+  }
+  /** The per-song grid nudge in the audio FILE's own frames (as the hot cue store keeps it). */
+  setGridOffset(sha256: string, fileFrames: number): void {
+    requireAudio(Number.isSafeInteger(fileFrames), 'A grid nudge uses whole frames.');
+    if (fileFrames === 0) this.gridOffsets.delete(sha256); else this.gridOffsets.set(sha256, fileFrames);
+  }
+  gridOffsetOf(sha256: string): number { return this.gridOffsets.get(sha256) ?? 0; }
+
+  private deckVoice(side: DeckId): (Voice & {source: RecordedSource; set: NonNullable<Voice['set']>}) | null {
+    const voice = this.voices.find(v => v.set?.deck === side);
+    return voice && voice.set && voice.source instanceof RecordedSource ? voice as Voice & {source: RecordedSource; set: NonNullable<Voice['set']>} : null;
+  }
+  /** Grid order: settled merged analysis > measured dossier grid > requested; nudge applied. Cached per song. */
+  private gridFor(asset: AudioAsset): TransportGrid {
+    const rate = this.clock.sampleRate, sha = asset.file.sha256;
+    const analysis = this.analyses.settledSong(asset, rate), dossier = this.dossierGrids.get(sha), offset = this.gridOffsetOf(sha);
+    const cached = this.gridCache.get(asset.id);
+    if (cached && cached.analysis === analysis && cached.dossier === dossier && cached.offset === offset) return cached.grid;
+    const grid = resolveTransportGrid({asset, sampleRate: rate, analysis, dossier: dossier ?? null, offsetFileFrames: offset});
+    this.gridCache.set(asset.id, {analysis, dossier, offset, grid});
+    return grid;
+  }
+
+  /**
+   * Why a beat jump cannot be scheduled on `side` now, or null when it can: a playing set deck whose song plays
+   * native PCM at unity with a settled entry, no exit and no splice in progress. `ignoreExit` reports readiness as
+   * if a not-yet-audible handover exit were cancelled first (the DJ's re-plan path).
+   */
+  performanceReady(side: DeckId, ignoreExit = false): string | null {
+    if (!this.routeFree || !this.deckMixer) return 'Beat jump needs a set.';
+    const voice = this.deckVoice(side);
+    if (!voice) return `Deck ${side.toUpperCase()} has no song.`;
+    if (!this.wantsRunning || this.state === 'loading' || this.context.state !== 'running') return 'Playback is not running.';
+    return voice.source.segmentReadiness(this.clock.currentFrame, ignoreExit);
+  }
+
+  /** The transport map of one deck anchored at the current audio-clock frame, or null when nothing plays there. */
+  transport(side: DeckId): TransportMap | null {
+    const voice = this.deckVoice(side), now = this.clock.currentFrame;
+    if (!this.routeFree || !voice || now < voice.start.at.frame || now >= voice.source.endFrame) return null;
+    let native: number;
+    try { native = voice.source.playheadNative(now); } catch { return null; }
+    return new TransportMap({sampleRate: this.clock.sampleRate, nativeFrames: voice.source.nativeRecording.buffer.length,
+      base: {clockFrame: now, nativeFrame: native}, grid: this.gridFor(voice.set.asset)});
+  }
+
+  /**
+   * One manual performance action on the audio clock (no timers). A jump moves the playhead by whole beats at the
+   * next beat/bar (or 100 ms ahead with quantize off) through a transactional 10 ms equal-power splice; cancel
+   * withdraws a prepared jump before it fires; nudge shifts the song's grid by 5 ms (max +-50 ms). A refusal changes
+   * nothing. `dryRun` reports what would happen without scheduling. `ignorePending` is the DJ's re-plan path: it
+   * checks readiness as if a not-yet-audible handover were cancelled first.
+   */
+  perform(action: PerformAction, options: {readonly dryRun?: boolean; readonly ignorePending?: boolean} = {}): PerformResult {
+    if (this.routeFree) this.settleCompletedTransition();
+    this.retirePerformedMoves();
+    const result = (status: PerformResult['status'], reason: string, move?: PreparedMove): PerformResult => {
+      if (!options.dryRun) this.perfRequested = {action: structuredClone(action), status, reason};
+      return move ? {status, reason, move} : {status, reason};
+    };
+    const side = action.side;
+    if (!this.routeFree || !this.deckMixer) return result('refused', 'Performance actions need a set.');
+    const voice = this.deckVoice(side);
+    if (!voice) return result('refused', `Deck ${side.toUpperCase()} has no song.`);
+    const asset = voice.set.asset, sha = asset.file.sha256;
+    if (action.kind === 'nudge') {
+      const fileRate = asset.file.sample_rate, limit = gridOffsetLimitFrames(fileRate);
+      const next = this.gridOffsetOf(sha) + action.steps * nudgeStepFrames(fileRate);
+      if (Math.abs(next) > limit) return result('refused', `The grid nudge is already at its ${Math.round(1000 * limit / fileRate)} ms limit.`);
+      if (options.dryRun) return result('applied', 'Grid nudge allowed.');
+      this.setGridOffset(sha, next);
+      return result('applied', `Grid nudged ${action.steps > 0 ? 'later' : 'earlier'}; now ${(1000 * next / fileRate).toFixed(1)} ms. Only later quantized actions use it; the music is unchanged.`);
+    }
+    const pendingHandover = this.plan !== null || this.mixAbort !== null;
+    if (pendingHandover && !options.ignorePending) {
+      return result('refused', 'A handover is being prepared or is scheduled; the DJ must re-plan it around a playhead move.');
+    }
+    const now = this.clock.currentFrame;
+    if (action.kind === 'cancel') {
+      const move = this.perfMoves.get(side);
+      if (!move) return result('refused', `No prepared jump on deck ${side.toUpperCase()}.`);
+      if (now + 128 >= move.atFrame) return result('refused', 'Too late: the jump is about to fire or has fired.');
+      if (options.dryRun) return result('cancelled', 'The prepared jump can be cancelled.', move);
+      if (!voice.source.cancelSegment()) return result('refused', 'Too late: the jump could not be withdrawn.');
+      this.perfMoves.delete(side);
+      return result('cancelled', `Prepared jump cancelled; the song keeps playing from where it was.`, move);
+    }
+    // Beat jump.
+    if (this.perfMoves.has(side)) return result('refused', 'A jump is already prepared on this deck; cancel it or let it fire first.');
+    const why = this.performanceReady(side, !!options.ignorePending);
+    if (why) return result('refused', why);
+    const map = this.transport(side);
+    if (!map) return result('refused', 'The deck has no playhead to move.');
+    const at = map.nextQuantum(now, action.quantize), fromNative = map.sourceAt(at);
+    const toNative = map.jumpTarget(fromNative, action.beats);
+    if (!map.targetInRange(toNative)) {
+      return result('refused', `A ${action.beats > 0 ? '+' : ''}${action.beats} beat jump would leave the song (the target must be at least one bar before the end).`);
+    }
+    if (at + map.spliceFrames >= voice.source.endFrame) return result('refused', 'The song ends before the jump could finish.');
+    const move: PreparedMove = {side, kind: 'jump', assetId: asset.id, atFrame: at, spliceEndFrame: at + map.spliceFrames,
+      fromNative, toNative, beats: action.beats, quantize: action.quantize, gridSource: map.grid.source};
+    if (options.dryRun) return result('prepared', 'The jump can be scheduled.', move);
+    try { voice.source.scheduleSegment(this.clock.stamp(at), toNative, map.spliceFrames); }
+    catch (error) { return result('refused', `${error instanceof Error ? error.message : String(error)} The song keeps playing unchanged.`); }
+    this.perfMoves.set(side, move);
+    // A background pair-search table planned from the old playhead is stale now.
+    this.cancelPairSearch('the playhead moved');
+    const unit = action.quantize === 'off' ? 'unquantized, 100 ms ahead' : `on the next ${action.quantize}`;
+    return result('prepared', `Jump ${action.beats > 0 ? '+' : ''}${action.beats} beat${Math.abs(action.beats) === 1 ? '' : 's'} prepared ${unit} (${GRID_SOURCE_LABELS[map.grid.source]}). Cancellable until it fires.`, move);
+  }
+
+  /** Records a refusal decided by the DJ (for example an audible handover) as the latest requested action. */
+  notePerformRefusal(action: PerformAction, reason: string): void { this.perfRequested = {action: structuredClone(action), status: 'refused', reason}; }
+
+  /** Moves whose fire frame has passed become the deck's last audible move. */
+  private retirePerformedMoves(): void {
+    const now = this.clock.currentFrame;
+    for (const [side, move] of [...this.perfMoves]) {
+      const voice = this.deckVoice(side);
+      if (!voice || voice.set.asset.id !== move.assetId) { this.perfMoves.delete(side); continue; }
+      if (now >= move.atFrame) { this.perfMoves.delete(side); this.perfLast.set(side, move); }
+    }
+  }
+
+  private performanceSnapshot(frame: number): PerformanceSnapshot {
+    if (!this.routeFree) return {requested: this.perfRequested, prepared: [], audible: []};
+    this.retirePerformedMoves();
+    const audible: AudibleDeckTransport[] = [];
+    for (const side of ['a', 'b'] as const) {
+      const voice = this.deckVoice(side), map = voice ? this.transport(side) : null;
+      if (!voice || !map) continue;
+      const nativeFrame = map.sourceAt(frame), sha = voice.set.asset.file.sha256, offset = this.gridOffsetOf(sha);
+      const last = this.perfLast.get(side);
+      audible.push({side, assetId: voice.set.asset.id, nativeFrame, beat: map.beatAt(frame), gridSource: map.grid.source,
+        gridLabel: GRID_SOURCE_LABELS[map.grid.source], gridOffsetFileFrames: offset,
+        gridOffsetMs: Math.round(10000 * offset / voice.set.asset.file.sample_rate) / 10,
+        notReady: this.performanceReady(side), lastMove: last && last.assetId === voice.set.asset.id ? {...last} : null});
+    }
+    return {requested: this.perfRequested ? structuredClone(this.perfRequested) : null,
+      prepared: [...this.perfMoves.values()].map(m => ({...m})), audible};
+  }
+
 
   /** Asset IDs of every set recording in pack (catalogue) order. */
   setSongs(): readonly AudioAsset[] {
@@ -953,7 +1159,7 @@ export class SmallPlayer {
     const report = await this.mixPrecheck!({plan: prepared.plan, from: map.outgoing.nativeRecording, to: toRecording, incoming: prepared.incoming,
       entryFrame: prepared.entryFrame, fromGain: map.outgoing.levelGain, ...(loopBuffer ? {loopBuffer} : {}),
       analysis: {from: gridAlignedAnalysis(analysisA, choice.fromGrid), to: gridAlignedAnalysis(analysisB, choice.toGrid)},
-      fromPlayback: {recording: map.outgoing.recording, entryFrame: map.fromSet.offset, elapsedFrames: effect - job.voice.start.at.frame}}, signal);
+      fromPlayback: map.playbackAt(effect)}, signal);
     return {status: report.status, reason: report.reason, evaluation: report.evaluation,
       prepared: {choice, prepared, ...(loopBuffer ? {loopBuffer} : {}), report}, heavy: prepared.incoming !== toRecording || !!loopBuffer,
       effectFrame: prepared.plan.fromExitFrame - prepared.plan.preRollFrames, renderMs, checkMs: Math.round(nowMs() - t1)};
@@ -963,6 +1169,30 @@ export class SmallPlayer {
   private voiceMap(from: Voice) {
     const outgoing = from.source as RecordedSource, fromSet = from.set!, rate = this.clock.sampleRate;
     const nativeFrames = outgoing.nativeRecording.buffer.length;
+    const mapped = this.entryVoiceMap(from, outgoing, fromSet, nativeFrames);
+    // The song's original entry in native frames: the Auto 'entry' boundary anchor survives playhead moves.
+    const entryNative = mapped.toNative(fromSet.offset);
+    const delayFor = (plan: ChosenSet['plan']): number => 'entryDelayFrames' in plan ? plan.entryDelayFrames ?? 0 : 0;
+    const base = outgoing.segmentBases.at(-1);
+    if (!base) {
+      return {outgoing, fromSet, nativeFrames, ...mapped, entryNative, delayFor,
+        atFor: (plan: ChosenSet['plan']): ClockStamp => this.clock.stamp(mapped.clockAt(plan.fromExitFrame) + delayFor(plan)),
+        playbackAt: (effect: number) => ({recording: outgoing.recording, entryFrame: fromSet.offset, elapsedFrames: effect - from.start.at.frame})};
+    }
+    // S22: after a playhead move the voice plays native PCM at unity from its latest anchor; "buffer" frames are
+    // native frames. Nothing may be planned before the move's splice has finished.
+    const splice = outgoing.pendingSegment ? outgoing.pendingSegment.end - outgoing.pendingSegment.at : 0;
+    const bufferAt = (clockFrame: number): number => base.native + Math.max(clockFrame, base.clock + splice) - base.clock;
+    return {outgoing, fromSet, nativeFrames, toNative: (b: number): number => b, toBuffer: (n: number): number => n, bufferAt,
+      earliestNative: (): number => bufferAt(this.clock.currentFrame + this.leadFrames + 2 * rate), entryNative, delayFor,
+      atFor: (plan: ChosenSet['plan']): ClockStamp => this.clock.stamp(base.clock + plan.fromExitFrame - base.native + delayFor(plan)),
+      // Context only (the pre-check validates it): the native recording from the anchor.
+      playbackAt: (effect: number) => ({recording: outgoing.nativeRecording, entryFrame: base.native, elapsedFrames: effect - base.clock})};
+  }
+
+  /** The entry-time mapping of a set voice (before any playhead move). */
+  private entryVoiceMap(from: Voice, outgoing: RecordedSource, fromSet: NonNullable<Voice['set']>, nativeFrames: number) {
+    const rate = this.clock.sampleRate;
     const toNative = (bufferFrame: number): number => outgoing.nativeRate ? outgoing.nativeFrameAtClock(from.start.at.frame + bufferFrame - fromSet.offset) : fromSet.nativeJoin && bufferFrame >= fromSet.nativeJoin.outputFrame
       ? fromSet.nativeJoin.sourceFrame + bufferFrame - fromSet.nativeJoin.outputFrame
       : fromSet.mapping ? (fromSet.sourceStartFrame ?? 0) + sourceFrameAtOutput(fromSet.mapping, bufferFrame) : bufferFrame;
@@ -976,16 +1206,15 @@ export class SmallPlayer {
     // Native A frame now, and the earliest native A frame with a two-second preparation allowance.
     const earliestNative = (): number => Math.max(settledNative, toNative(fromSet.offset),
       toNative(bufferAt(this.clock.currentFrame + this.leadFrames + 2 * rate)));
-    const delayFor = (plan: ChosenSet['plan']): number => 'entryDelayFrames' in plan ? plan.entryDelayFrames ?? 0 : 0;
-    const atFor = (plan: ChosenSet['plan']): ClockStamp => this.clock.stamp((outgoing.nativeRate ? outgoing.clockFrameAtNative(plan.fromExitFrame) :
-      from.start.at.frame + toBuffer(plan.fromExitFrame) - fromSet.offset) + delayFor(plan));
-    return {outgoing, fromSet, nativeFrames, toNative, toBuffer, bufferAt, earliestNative, delayFor, atFor};
+    const clockAt = (nativeFrame: number): number => outgoing.nativeRate ? outgoing.clockFrameAtNative(nativeFrame) :
+      from.start.at.frame + toBuffer(nativeFrame) - fromSet.offset;
+    return {toNative, toBuffer, bufferAt, earliestNative, clockAt};
   }
 
   /** Ladder window for one Next request: from the earliest frame to 8 bars past the requested boundary. */
   private engineWindow(job: PairJob, boundary: SetBoundary, map: ReturnType<SmallPlayer['voiceMap']>): LadderWindow {
     const grid = job.ctx!.gridA, earliest = map.earliestNative();
-    const anchorBar = boundary.anchor === 'song' ? 0 : Math.max(0, Math.round((map.toNative(map.fromSet.offset) - downbeatAt(grid, 0)) / grid.barFrames));
+    const anchorBar = boundary.anchor === 'song' ? 0 : Math.max(0, Math.round((map.entryNative - downbeatAt(grid, 0)) / grid.barFrames));
     const first = nextBoundary(grid, anchorBar, boundary.bars, earliest);
     const wait = this.djSettings?.effective.waitBars ?? SET_WAIT_LIMIT_BARS;
     const level = this.djSettings?.effective.explore.level;
@@ -1057,7 +1286,7 @@ export class SmallPlayer {
       const nativeFrames = outgoing.nativeRecording.buffer.length;
       const requestedGrid = setBarGrid(fromSet.asset, null, rate);
       const currentBuffer = fromSet.offset + this.clock.currentFrame + this.leadFrames + 2 * rate - from.start.at.frame;
-      const currentNative = outgoing.nativeRate ? outgoing.nativeFrameAtClock(this.clock.currentFrame + this.leadFrames + 2 * rate) : fromSet.nativeJoin && currentBuffer >= fromSet.nativeJoin.outputFrame
+      const currentNative = outgoing.segmentBases.length ? this.voiceMap(from).bufferAt(this.clock.currentFrame + this.leadFrames + 2 * rate) : outgoing.nativeRate ? outgoing.nativeFrameAtClock(this.clock.currentFrame + this.leadFrames + 2 * rate) : fromSet.nativeJoin && currentBuffer >= fromSet.nativeJoin.outputFrame
         ? fromSet.nativeJoin.sourceFrame + currentBuffer - fromSet.nativeJoin.outputFrame
         : fromSet.mapping ? (fromSet.sourceStartFrame ?? 0) + sourceFrameAtOutput(fromSet.mapping, currentBuffer) : currentBuffer;
       const entryNative = fromSet.mapping ? (fromSet.sourceStartFrame ?? 0) + sourceFrameAtOutput(fromSet.mapping, fromSet.offset) : fromSet.offset;
@@ -1099,7 +1328,7 @@ export class SmallPlayer {
       const toRecording = await this.decodeSetSong(targetId);
       if (!current()) return;
       const map = this.voiceMap(from);
-      const {toNative, toBuffer, earliestNative} = map;
+      const {toBuffer, earliestNative} = map;
       let choice!: SetTransitionChoice;
       let prepared!: PreparedSet, at!: ClockStamp, loopBuffer: AudioBuffer | undefined, precheck: PrecheckReport | null = null;
       const failedChecks: {recipe: string; reason: string}[] = [];
@@ -1168,7 +1397,7 @@ export class SmallPlayer {
         const analysisA = a.ok ? a.analysis : null, analysisB = b.ok ? b.analysis : null;
         const grid = setBarGrid(fromSet.asset, analysisA, rate);
         const anchorBar = boundary.anchor === 'song' ? 0 : Math.max(0,
-          Math.round((toNative(fromSet.offset) - downbeatAt(grid, 0)) / grid.barFrames));
+          Math.round((map.entryNative - downbeatAt(grid, 0)) / grid.barFrames));
         // S21: candidates are tried in policy order; a render, deadline or pre-check rejection excludes
         // that recipe and the next candidate is prepared. Nothing is scheduled until one passes.
         const exclude: string[] = [];
@@ -1254,7 +1483,7 @@ export class SmallPlayer {
           const report = await this.checkSelectedMix({plan: candidate, from: outgoing.nativeRecording, to: toRecording,
             incoming: prepared.incoming, entryFrame: prepared.entryFrame, fromGain: outgoing.levelGain,
             ...(loopBuffer ? {loopBuffer} : {}), analysis: {from: gridAlignedAnalysis(analysisA, (choice as Exclude<SetTransitionChoice, {kind: 'unavailable'}>).fromGrid), to: gridAlignedAnalysis(analysisB, (choice as Exclude<SetTransitionChoice, {kind: 'unavailable'}>).toGrid)},
-            fromPlayback: {recording: outgoing.recording, entryFrame: fromSet.offset, elapsedFrames: effectFrame - from.start.at.frame}},
+            fromPlayback: map.playbackAt(effectFrame)},
           controller.signal, current, attempt < SET_CANDIDATE_ATTEMPTS, !unavailableRetried);
           if (!current()) return;
           if (report !== false) {
@@ -1425,7 +1654,10 @@ export class SmallPlayer {
     if (!this.plan || this.voices.length < 2 || this.clock.currentFrame < this.plan.end.frame) return;
     if (this.hybrid || !this.voices.every(v => v.set)) return;
     const last = this.voices.at(-1)!;
-    for (const voice of this.voices.slice(0, -1)) voice.source.release();
+    for (const voice of this.voices.slice(0, -1)) {
+      voice.source.release();
+      if (voice.set) { this.perfMoves.delete(voice.set.deck); this.perfLast.delete(voice.set.deck); }
+    }
     this.voices = [last];
     if (last.source instanceof RecordedSource) last.source.settleMixEntry();
     this.plan = null;
@@ -1469,6 +1701,7 @@ export class SmallPlayer {
     this.abortMixPreparation();
     for (const voice of this.voices) voice.source.release();
     this.voices = [];
+    this.perfMoves.clear(); this.perfLast.clear();
     this.plan = null;
     this.hybrid = null;
     this.mix = null;

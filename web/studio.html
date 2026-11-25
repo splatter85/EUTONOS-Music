@@ -76,6 +76,11 @@
             <label class="check"><input id="set-loop" type="checkbox" autocomplete="off"> Loop the set</label>
             <button id="set-requeue" class="chip" type="button">Queue the whole set</button>
           </div>
+          <details id="set-perform" class="set-booth" open hidden>
+            <summary>Performance: beat jump and grid</summary>
+            <p class="dim">Jump moves the playing song back or forward by whole beats, landing on the next beat or bar of its grid (at least 100 ms ahead) through a 10 ms splice. A prepared jump can be cancelled until it fires. During an audible handover jumps are refused; a scheduled handover is re-planned from the new place. The grid nudge shifts the beat grid 5 ms at a time (at most 50 ms) and is saved per song. Listening is not tested.</p>
+            <div id="set-perform-card"></div>
+          </details>
           <details id="set-sources" class="set-booth" open hidden>
             <summary>Song sources</summary>
             <p class="dim">The DJ plays the union of the ticked sources. Ticking or unticking changes the set and the queue refreshes. Songs from folders are local only. Rate any song here or on the phone: love, like or dislike (press the same rating again to clear). A disliked song is never played; it stays below as a negative example and Undo brings it back. Ratings of Music Studio songs are saved in Music Studio.</p>

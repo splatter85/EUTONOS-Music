@@ -163,6 +163,8 @@ main { flex: 1; padding: 16px 18px; width: 100%; max-width: 1400px; margin: 0 au
 .set-card { display: flex; flex-direction: column; gap: 10px; }
 .set-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 16px; }
 .set-controls label { display: flex; align-items: center; gap: 6px; font-size: 13px; }
+.perform-row { margin-top: 8px; }
+.perform-readout { margin: 4px 0 0; font-size: 13px; }
 .set-controls select { max-width: 100%; }
 .set-mix { margin: 0; font-weight: 600; }
 .set-sub { margin: 6px 0 0; font-size: 13px; color: var(--dim); font-weight: 600; }

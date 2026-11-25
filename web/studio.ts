@@ -29,6 +29,10 @@ import {SettingsCard} from './dj-settings-ui.js';
 import {describeSnapshot, resolveDjSettings, summarizeSnapshot} from './dj-settings.js';
 import {PhoneAutoStart, PhoneStream, relayFromLocation, takeRelayToken} from './phone-stream.js';
 import {SetDeckControls} from './deck-controls.js';
+import {PerformControls} from './perform-controls.js';
+import {HotCueStore} from './hot-cue-store.js';
+import {dossierGridHint} from './transport-map.js';
+import {identityOfAsset} from './song-dossier.js';
 import {PersistentSetAnalysisCache} from './set-analysis-cache.js';
 import {SetSongList, type SongRater} from './set-song-list.js';
 import {StudioDossiers} from './studio-dossiers.js';
@@ -210,6 +214,8 @@ function renderTop(): void {
 type Action = ControlRequest extends infer R ? R extends ControlRequest ? Omit<R, 'schemaVersion' | 'commandId' | 'expectedRevision' | 'source'> : never : never;
 const djError = $('dj-error');
 const setDeckControls = isSet ? new SetDeckControls(() => djPlayer) : null;
+/** S22 increment 1: beat jump, quantize and grid nudge (created with the set-mode stores below). */
+let performControls: PerformControls | null = null;
 function getDj(): DeterministicDj {
   if (dj) return dj;
   if (!loaded) throw new Error('The pack is still loading.');
@@ -430,6 +436,7 @@ function renderDj(): void {
     renderSet();
     const upcoming = (control?.queue ?? []).flatMap(q => loaded?.pack.assets.filter(a => a.id === q.trackId) ?? []);
     setDeckControls?.render(upcoming);
+    performControls?.render();
   }
 }
 
@@ -827,6 +834,13 @@ if (isSet) {
     onChange: () => { setText('set-analysis', dossiers?.text() ?? ''); }});
   setInterval(() => { void dossiers?.store.flush(); }, 30_000);
   setInterval(() => { void store.tick(); }, 15_000);
+  // S22 increment 1: performance row. The grid nudge is saved per song through the hot cue store (PC file via the relay).
+  const cues = new HotCueStore({endpoint: phoneToken ? `${phoneRelay}/api/dj/cues` : null, token: phoneToken});
+  void cues.sync();
+  performControls = new PerformControls({host: $('set-perform-card'), player: () => djPlayer, store: cues,
+    send: action => send({type: 'perform', action}),
+    dossierGrid: async asset => dossierGridHint(await dossiers?.store.lookup(identityOfAsset(asset)).catch(() => null) ?? null)});
+  $('set-perform').hidden = false;
 }
 function runPhoneCommand(command: PhoneCommand): string {
   renderDj();

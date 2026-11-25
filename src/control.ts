@@ -12,6 +12,15 @@ interface RequestBase {
   readonly source: 'manual' | 'automation';
 }
 export type TransportAction = 'play' | 'pause' | 'stop' | 'mute' | 'unmute';
+/**
+ * S22 increment 1 performance action on one deck (manual only): a quantized beat jump, cancelling a prepared
+ * playhead move, or a 5 ms grid nudge. The DJ arbitrates against the transition phase before the player acts.
+ */
+export type PerformAction =
+  | { readonly kind: 'jump'; readonly side: 'a' | 'b'; readonly beats: number; readonly quantize: 'beat' | 'bar' | 'off' }
+  | { readonly kind: 'cancel'; readonly side: 'a' | 'b' }
+  | { readonly kind: 'nudge'; readonly side: 'a' | 'b'; readonly steps: -1 | 1 };
+export const PERFORM_JUMP_BEATS = [1, 2, 4, 8, 16] as const;
 export type ControlRequest = RequestBase & (
   | { readonly type: 'setState'; readonly state: MusicState }
   | { readonly type: 'requestGenre'; readonly genreId: string | null }
@@ -23,6 +32,7 @@ export type ControlRequest = RequestBase & (
   | { readonly type: 'nextSong' }
   | { readonly type: 'hold'; readonly enabled: boolean }
   | { readonly type: 'transport'; readonly action: TransportAction }
+  | { readonly type: 'perform'; readonly action: PerformAction }
 );
 
 /** Entries are already validated and eligible for this session by the caller.
@@ -83,6 +93,19 @@ function canonical(value: unknown): string {
 }
 const states: readonly MusicState[] = ['browse', 'explore', 'drive', 'surge', 'afterglow'];
 const actions: readonly TransportAction[] = ['play', 'pause', 'stop', 'mute', 'unmute'];
+/** Strict shape check of a performance action (unknown keys refused). */
+export function validPerformAction(value: unknown): value is PerformAction {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const a = value as Record<string, unknown>, keys = Object.keys(a).sort().join(',');
+  if (a.side !== 'a' && a.side !== 'b') return false;
+  switch (a.kind) {
+    case 'jump': return keys === 'beats,kind,quantize,side' && typeof a.beats === 'number' && Number.isInteger(a.beats)
+      && (PERFORM_JUMP_BEATS as readonly number[]).includes(Math.abs(a.beats)) && ['beat', 'bar', 'off'].includes(a.quantize as string);
+    case 'cancel': return keys === 'kind,side';
+    case 'nudge': return keys === 'kind,side,steps' && (a.steps === 1 || a.steps === -1);
+    default: return false;
+  }
+}
 function validRequest(request: ControlRequest): boolean {
   if (request.schemaVersion !== CONTROL_VERSION || typeof request.commandId !== 'string'
     || !request.commandId.trim() || request.commandId.length > 128
@@ -98,6 +121,7 @@ function validRequest(request: ControlRequest): boolean {
     case 'hold': return typeof request.enabled === 'boolean';
     case 'transport': return actions.includes(request.action);
     case 'nextSong': case 'cancelNext': return true;
+    case 'perform': return validPerformAction(request.action);
     default: return false;
   }
 }
@@ -187,6 +211,7 @@ export class ControlContract {
           break;
         }
         case 'cancelNext': break; // execution owner decides whether a future plan can still be cancelled
+        case 'perform': break; // the DJ arbitrates the phase and the player schedules (or refuses) on the audio clock
         case 'nextSong': this.requested = { ...this.requested, nextRequests: this.requested.nextRequests + 1 }; break;
         case 'hold': this.requested = { ...this.requested, hold: request.enabled }; break;
         case 'transport': {
@@ -258,7 +283,7 @@ export class ControlContract {
   private check(request: ControlRequest): RejectionCode | null {
     if (!validRequest(request)) return 'invalid-request';
     if (request.expectedRevision !== this.revision) return 'stale-revision';
-    if (request.source !== 'manual' && ['hold', 'transport', 'queueTrack', 'nextSong', 'cancelQueue', 'cancelNext', 'reorderQueue'].includes(request.type)) return 'manual-only';
+    if (request.source !== 'manual' && ['hold', 'transport', 'queueTrack', 'nextSong', 'cancelQueue', 'cancelNext', 'reorderQueue', 'perform'].includes(request.type)) return 'manual-only';
     if (this.requested.hold && (request.type === 'setState' || request.type === 'requestGenre')) return 'held';
     if (request.type === 'queueTrack') {
       if (!this.tracks.has(request.trackId)) return 'missing-track';
