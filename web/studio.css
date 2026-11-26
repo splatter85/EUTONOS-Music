@@ -273,3 +273,15 @@ main { flex: 1; padding: 16px 18px; width: 100%; max-width: 1400px; margin: 0 au
 .src-song-meta { color: var(--dim); font-size: 12px; }
 #set-songs .src-rate { margin-left: 4px; }
 .perform-fx label { font-size: 13px; }
+
+/* EMF-S23: transition editor, blind A/B and queue reorder suggestion */
+.audition-pin-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-top: 8px; }
+.audition-pin { margin: 0; font-size: 13px; overflow-wrap: anywhere; min-width: 0; }
+.audition-extras { grid-column: 2 / span 2; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.audition-ab-label { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; }
+.audition-ab { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--line); }
+.audition-ab-choose { display: flex; flex-wrap: wrap; gap: 6px 10px; margin-top: 8px; }
+.reorder-actions { display: flex; flex-wrap: wrap; gap: 6px 10px; margin-top: 8px; }
+.reorder-totals { margin: 6px 0 0; font-size: 13px; overflow-wrap: anywhere; }
+.reorder-list { margin: 6px 0 0; padding-left: 22px; font-size: 13px; overflow-wrap: anywhere; }
+.reorder-moved { font-weight: 600; }

@@ -96,6 +96,12 @@
             <summary>Audition transitions</summary>
             <p class="dim">Pick two songs (or the current pair) and list the DJ engine's ranked candidate handovers: style, where A leaves and B enters, tempo bridge, what learning says and what the checker will judge. Check one to hear the checker's own offline render of it in a separate preview, never through the live mix or the phone stream. Only candidates that pass the check can be played, and checking or playing is refused while the set is playing or paused. Your rating is saved like a live rating, with the booth setting, and feeds learning. The queue never changes. Listening is not tested.</p>
             <div id="set-audition-card"></div>
+            <p class="dim">Transition editor and blind A/B: pin one candidate for this exact pair so the live DJ tries exactly that handover (still pre-checked; if it fails, the DJ uses its own choice and says so). Tick two candidates for a blind A/B: the clips play as Clip 1 and Clip 2 in a random order and which is which is shown only after you choose. Your choice is saved and, with Learning on, nudges the DJ within its usual limits. Listening is not tested.</p>
+          </details>
+          <details id="set-reorder" class="set-booth">
+            <summary>Suggest a queue order</summary>
+            <p class="dim">Scores every pair of queued songs with the DJ engine's model and suggests the order with the best total. Nothing changes until you press Apply, which moves songs with the normal queue controls. The playing song never moves, an armed next song stays next, and Apply is off while Hold is on. A better modelled total is not a listening result.</p>
+            <div id="set-reorder-card"></div>
           </details>
           <p id="set-mix" class="set-mix" role="status">No handover planned yet.</p>
           <p id="set-analysis" class="dim" role="status"></p>

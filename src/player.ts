@@ -41,6 +41,7 @@ import {isRackPerformAction, type DeckPerformAction, type PerformAction, type Ra
 import {BEATS_PER_BAR, GRID_SOURCE_LABELS, nudgeStepFrames, resolveTransportGrid, TransportMap, type BeatPosition, type DossierGridHint,
   type QuantizeUnit, type TransportGrid, type TransportGridSource} from '../web/transport-map.js';
 import {gridOffsetLimitFrames} from '../web/hot-cues.js';
+import {TRANSITION_PINS_POLICY, type PinLookup, type TransitionPin} from '../web/transition-pins.js';
 import {LOOP_SEAM_SECONDS, loopAudibleNative, loopPassageProblem, renderLoopPassage, type LoopPassageSpec} from '../web/loop-render.js';
 import {renderTeaserPassage, spanRms, teaserPassageProblem} from '../web/teaser-render.js';
 import {engineOpportunities, type EngineOpportunities} from '../web/engine-hooks.js';
@@ -1586,6 +1587,13 @@ export class SmallPlayer {
   private learning: {snapshot: PriorSnapshot; history: SelectionKind[]} = {snapshot: defaultPriorSnapshot(), history: []};
   /** Applies a prior snapshot (em.transition-prior.v1); null returns the defaults. Used from the next handover on. */
   setTransitionPriors(snapshot: PriorSnapshot | null): void { this.learning = {...this.learning, snapshot: snapshot ?? defaultPriorSnapshot()}; }
+  /**
+   * EMF-S23: pinned handovers (`transition-pins@1`). With a lookup, Next tries the pinned engine candidate for the exact
+   * (playing song -> next song) audio pair through the exact-candidate planner call, pre-checks it like any other plan and
+   * falls back to the normal ladder with a visible note when it cannot be used. null (the default) changes nothing.
+   */
+  setTransitionPins(lookup: PinLookup | null): void { this.pinLookup = lookup; }
+  private pinLookup: PinLookup | null = null;
   get transitionPriors(): PriorSnapshot { return this.learning.snapshot; }
   /** Selection kinds of the handovers recorded this session, newest last (the explore cap's window). */
   get learningHistory(): readonly SelectionKind[] { return [...this.learning.history]; }
@@ -1715,17 +1723,23 @@ export class SmallPlayer {
   }
 
   /** Materialise one candidate exactly as Next would (plan, render, loop) and pre-check it. Never schedules. */
-  private async checkCandidate(job: PairJob, candidate: ScoredCandidate, signal: AbortSignal): Promise<CheckOutcome<KeptPlan>> {
-    const ctx = job.ctx!, map = this.voiceMap(job.voice), rate = this.clock.sampleRate;
+  private checkCandidate(job: PairJob, candidate: ScoredCandidate, signal: AbortSignal): Promise<CheckOutcome<KeptPlan>> {
+    const spec = candidate.spec;
+    return this.checkExact(job.voice, job.ctx!, {recipe: spec.recipe, exitBar: spec.exit.bar, entryFrame: spec.entry.frame, bars: spec.overlapBars, lastRung: spec.lastRung}, signal);
+  }
+  /** One exact candidate (pair search or EMF-S23 pin) through the exact-candidate planner call, rendered and pre-checked. */
+  private async checkExact(voice: Voice, ctx: {readonly analysisA: MixAnalysis; readonly analysisB: MixAnalysis; readonly toAsset: AudioAsset; readonly toRecording: DecodedRecording},
+    exact: {readonly recipe: string; readonly exitBar: number; readonly entryFrame: number | null; readonly bars: number | null; readonly lastRung: boolean},
+    signal: AbortSignal): Promise<CheckOutcome<KeptPlan>> {
+    const map = this.voiceMap(voice), rate = this.clock.sampleRate;
     const {analysisA, analysisB, toAsset, toRecording} = ctx;
     const t0 = nowMs();
-    const spec = candidate.spec;
     const choice = chooseSetTransition({
       from: {asset: map.fromSet.asset, analysis: analysisA, frames: map.nativeFrames, structure: analysisA.songStructure ?? null},
       to: {asset: toAsset, analysis: analysisB, frames: toRecording.buffer.length, channels: toRecording.buffer.numberOfChannels},
       sampleRate: rate, earliestFrame: map.earliestNative(), boundary: {bars: 4, anchorBar: 0},
       options: {fromLevelGain: map.outgoing.levelGain}, ...this.plannerSettings(),
-      candidate: {recipe: spec.recipe, exitBar: spec.exit.bar, entryFrame: spec.entry.frame, bars: spec.overlapBars, lastRung: spec.lastRung}});
+      candidate: {recipe: exact.recipe, exitBar: exact.exitBar, entryFrame: exact.entryFrame, bars: exact.bars, lastRung: exact.lastRung}});
     if (choice.kind === 'unavailable') return {status: 'refused', reason: choice.reason};
     const fail = (error: unknown): CheckOutcome<KeptPlan> => {
       if (signal.aborted) throw error;
@@ -1913,8 +1927,10 @@ export class SmallPlayer {
         task.catch(() => undefined);
         return task;
       };
-      // Live mode skips the A window analysis unless the table cannot serve this request.
-      let fromAnalysis = engineLive ? null : startA();
+      // EMF-S23: an active pin for this exact audio pair (never over an owner's own recipe choice).
+      const pin: TransitionPin | null = !ownerChoice && this.pinLookup ? this.pinLookup(fromSet.asset.file.sha256, toAsset.file.sha256) : null;
+      // Live mode (and a pin) skips the A window analysis unless the ladder has to serve this request.
+      let fromAnalysis = engineLive || pin ? null : startA();
       const toRecording = await this.decodeSetSong(targetId);
       if (!current()) return;
       const map = this.voiceMap(from);
@@ -1929,7 +1945,44 @@ export class SmallPlayer {
       let engine: {rung: 'L0' | 'L1'; candidate: ScoredCandidate; alternatives: readonly ScoredCandidate[]} | null = null;
       let shadow: LadderPick | null | undefined;
       const unsure: string[] = [];
-      if (job && !ownerChoice && this.pairSearchMode !== 'off') {
+      // EMF-S23: the pinned candidate goes first, through the same exact-candidate call and pre-check as the pair search.
+      let pinUsed: TransitionPin | null = null;
+      if (pin) {
+        this.mix = {phase: 'preparing', summary: null, reason: 'Checking the pinned handover for this pair…'};
+        const refuse = (reason: string): void => {
+          failedChecks.push({recipe: `pinned ${pin.key}`.slice(0, 120), reason: reason.slice(0, 240)});
+          unsure.push(`The pinned handover (${TRANSITION_PINS_POLICY}) could not be used: ${reason}`.slice(0, 240));
+        };
+        if (!this.mixPrecheck) refuse('no evaluator pre-check is available here, so it was not scheduled');
+        else if (pin.sampleRate !== rate) refuse(`it was pinned at ${pin.sampleRate} Hz and this output runs at ${rate} Hz`);
+        else {
+          const [a, b] = job ? [{ok: true as const, analysis: job.ctx!.analysisA}, {ok: true as const, analysis: job.ctx!.analysisB}]
+            : await Promise.all([this.analyses.analyzeSong(outgoing.nativeRecording, this.mixRuntime), this.analyses.analyzeSong(toRecording, this.mixRuntime)]);
+          if (!current()) return;
+          if (!a.ok || !b.ok) refuse('whole-song analysis is not available for this pair');
+          else {
+            const out: CheckOutcome<KeptPlan> = await this.checkExact(from, {analysisA: a.analysis, analysisB: b.analysis, toAsset, toRecording}, pin.candidate, controller.signal)
+              .catch(error => {
+                if (!current()) throw error;
+                return {status: 'unavailable' as const, reason: error instanceof Error ? error.message : String(error)};
+              });
+            if (!current()) return;
+            const kept = out.prepared;
+            const plan = kept?.prepared.plan;
+            const fits = !!kept && !!plan && map.atFor(plan).frame - map.delayFor(plan) - plan.preRollFrames >= this.clock.currentFrame + this.leadFrames &&
+              map.toBuffer(plan.fromExitFrame) + plan.automation.outgoing.durationFrames - plan.preRollFrames <= outgoing.playbackFrames &&
+              kept.prepared.entryFrame + plan.overlapFrames <= kept.prepared.incoming.buffer.length;
+            if ((out.status === 'pass' || out.status === 'warn') && kept && fits) {
+              choice = kept.choice; prepared = kept.prepared; loopBuffer = kept.loopBuffer; precheck = kept.report; at = map.atFor(prepared.plan);
+              pinUsed = pin;
+              unsure.push(`Pinned handover (${TRANSITION_PINS_POLICY}) ${pin.key} used; the pair search and the ladder were not consulted.`);
+            } else refuse(out.status === 'refused' ? `planner refused: ${out.reason}` : !fits && (out.status === 'pass' || out.status === 'warn')
+              ? 'its exit is no longer ahead of the playhead or the audio does not cover it' : `pre-check ${out.status.toUpperCase()}: ${out.reason}`);
+          }
+        }
+      }
+      if (pinUsed) { /* EMF-S23: the pinned plan is already prepared and checked. */ }
+      else if (job && !ownerChoice && this.pairSearchMode !== 'off') {
         const search = job.search!, window = this.engineWindow(job, boundary, map);
         // A kept plan is usable only while its effect is still ahead of the clock and the audio still covers it.
         const usable = (kept: KeptPlan): boolean => {
@@ -1980,7 +2033,7 @@ export class SmallPlayer {
           }
         }
       } else if (this.pairSearchMode !== 'off' && !ownerChoice) unsure.push('The pair search had no table for this pair yet.');
-      if (!engine) {
+      if (!engine && !pinUsed) {
         fromAnalysis ??= startA();
         const [a, b] = await Promise.all([fromAnalysis, this.incomingAnalysis(toRecording, controller.signal)]);
         if (!current()) return;
@@ -2123,8 +2176,10 @@ export class SmallPlayer {
         at.frame + plan.automation.incoming.durationFrames));
       const picked = choice as Exclude<SetTransitionChoice, {kind: 'unavailable'}>;
       // A clean cut or the last-rung layered entry reached only after measured pre-check FAILs is a fallback, never a plain pass.
-      const lastRungAfterFail = failedChecks.length > 0 && 'layered' in picked.plan && !!picked.plan.layered?.lastRung;
-      const cutAfterFail = failedChecks.length > 0 && (picked.plan.recipe === 'cut' || picked.plan.recipe === 'fallback-cut') || lastRungAfterFail;
+      // EMF-S23: an unusable pin is listed in rejected[] but is not a ladder pre-check failure.
+      const ladderFails = failedChecks.filter(f => !f.recipe.startsWith('pinned ')).length;
+      const lastRungAfterFail = ladderFails > 0 && 'layered' in picked.plan && !!picked.plan.layered?.lastRung;
+      const cutAfterFail = ladderFails > 0 && (picked.plan.recipe === 'cut' || picked.plan.recipe === 'fallback-cut') || lastRungAfterFail;
       const fallbackName = lastRungAfterFail ? 'Shortest layered entry (last rung)' : 'Clean cut (last resort)';
       const chosen: typeof picked = failedChecks.length ? {...picked,
         why: [...(picked.why ?? []), ...(cutAfterFail ? [`${fallbackName} reached after ${failedChecks.length} failed pre-check${failedChecks.length > 1 ? 's' : ''}; its own check is not a plain pass.`] : [])],
@@ -2139,7 +2194,7 @@ export class SmallPlayer {
         ...(engineRec.shadow ? [`Shadow pair search would have chosen ${engineRec.shadow.candidate ? `${engineRec.shadow.candidate.key} (${engineRec.shadow.rung})` : 'nothing (no usable checked plan)'}; the existing path scheduled this one.`] : [])];
       // Engine increment 6: how this plan was selected, its chance and the prior snapshot in force.
       let learningRec: LearningRecord | undefined;
-      if (selection) {
+      if (selection && !pinUsed) {
         let desc = descriptorOfChoice(recipeKey, chosen);
         if (engine) desc = {...desc, context: {...descriptorOfCandidate(engine.candidate, desc.context.band ?? null).context, ...desc.context}};
         const menu = chosen.menu;
@@ -2158,9 +2213,12 @@ export class SmallPlayer {
       }
       const learnWhy = learningRec ? [`Selection (${LEARNING_POLICY.version}): ${learningRec.selection === 'explore' ? 'explore draw, priors ignored' : learningRec.selection === 'learned' ? `learned draw, bounded term ${learningRec.term ?? 0}` : 'deterministic Auto'}` +
         ` (chance ${learningRec.chance}; at most ${LEARNING_POLICY.exploreCap.max} explore draw in ${LEARNING_POLICY.exploreCap.window} handovers${this.djSettings?.effective.learning ? '' : '; learning off'}; prior ${priors.hash}, ${priors.source.ratings} rated plans).`] : [];
-      const chosenWithRung: typeof chosen = ladderWhy.length || learnWhy.length ? {...chosen, why: [...(chosen.why ?? []), ...ladderWhy, ...learnWhy]} : chosen;
+      // EMF-S23: a used pin, or one that could not be used, is always said in plain words.
+      const pinWhy = pinUsed ? [`Pinned by the owner (${TRANSITION_PINS_POLICY}): ${pinUsed.key}, pre-checked now (${precheck ? precheckLabel(precheck) : 'no report'}); listening NOT TESTED.`]
+        : pin ? [`The pinned handover ${pin.key} could not be used (${failedChecks.find(f => f.recipe.startsWith('pinned '))?.reason ?? 'unknown'}); the ladder chose this one instead.`] : [];
+      const chosenWithRung: typeof chosen = ladderWhy.length || learnWhy.length || pinWhy.length ? {...chosen, why: [...(chosen.why ?? []), ...pinWhy, ...ladderWhy, ...learnWhy]} : chosen;
       const record = setTransitionRecord(chosenWithRung, {id: fromSet.asset.id, sha256: fromSet.asset.file.sha256},
-        {id: toAsset.id, sha256: toAsset.file.sha256, frames: toRecording.buffer.length}, rate, explore ? 'explore' : options.recipe && options.recipe !== 'auto' ? 'manual' : 'auto', explore?.seed ?? null, engineRec,
+        {id: toAsset.id, sha256: toAsset.file.sha256, frames: toRecording.buffer.length}, rate, pinUsed ? 'manual' : explore ? 'explore' : options.recipe && options.recipe !== 'auto' ? 'manual' : 'auto', pinUsed ? null : explore?.seed ?? null, engineRec,
         this.djSettings ? ('allowListOverridden' in picked.plan && picked.plan.allowListOverridden ? {...this.djSettings.stamp, allowListOverridden: true} : this.djSettings.stamp) : undefined,
         learningRec);
       from.set = {...fromSet, bpm: plan.fromBpm, grid: chosen.fromGrid.source,
@@ -2176,7 +2234,7 @@ export class SmallPlayer {
       const tempoRatio = 'tempoRatio' in plan ? plan.tempoRatio : 1;
       this.mix = {phase: 'scheduled', earliestEffect: effect, ...(precheck ? {precheck} : {}),
         ...(cutAfterFail ? {fallbackAfterFailedPrecheck: {failedChecks: failedChecks.length, last: failedChecks.at(-1)!.reason}} : {}),
-        reason: `${engine ? `Pair search ${engine.rung}: ${engine.rung === 'L0' ? 'checked plan from the table' : 'best modelled candidate, checked now'}. ` : ''}${chosen.kind === 'route-free' ? chosen.plan.reason : `Analyzed ${plan.recipe} at bar ${chosen.exitBar + 1}.`} ${precheck ? (cutAfterFail
+        reason: `${pinUsed ? `Pinned handover (${TRANSITION_PINS_POLICY}). ` : pin ? 'Pinned handover unusable; the ladder chose. ' : ''}${engine ? `Pair search ${engine.rung}: ${engine.rung === 'L0' ? 'checked plan from the table' : 'best modelled candidate, checked now'}. ` : ''}${chosen.kind === 'route-free' ? chosen.plan.reason : `Analyzed ${plan.recipe} at bar ${chosen.exitBar + 1}.`} ${precheck ? (cutAfterFail
           ? `Fallback after ${failedChecks.length} failed pre-check${failedChecks.length > 1 ? 's' : ''} (last: ${failedChecks.at(-1)!.reason}); ${lastRungAfterFail ? 'the shortest layered entry itself' : 'the cut itself'}: ${precheckLabel(precheck)}`
           : precheckLabel(precheck)) + '. ' : ''}Listening is untested.`,
         summary: {recipe: plan.recipe, fromBpm: plan.fromBpm, toBpm: plan.toBpm, tempoRatio,
@@ -2198,7 +2256,7 @@ export class SmallPlayer {
             ...('choreography' in plan && plan.choreography ? {choreography: plan.choreography.description} : {}),
             entry: {seconds: plan.toEntryFrame / rate, fraction: plan.toEntryFrame / toRecording.buffer.length,
               rank: 'entry' in plan ? plan.entry?.rank ?? null : null}}}};
-      if (explore && this.explore) this.explore = {...this.explore, next: (this.explore.next + 1) % 2 ** 31};
+      if (explore && this.explore && !pinUsed) this.explore = {...this.explore, next: (this.explore.next + 1) % 2 ** 31};
       if (learningRec) this.learning = {...this.learning, history: [...this.learning.history, learningRec.selection].slice(-32)};
       this.lastFamily = familyOf(recipeKey);
       this.decisions.add({at: new Date().toISOString(), fromId: fromSet.asset.id, toId: toAsset.id, kind: 'decision',
