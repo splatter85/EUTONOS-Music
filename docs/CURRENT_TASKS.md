@@ -8,7 +8,7 @@ The owner’s next-four-stage assignment advanced **EMF-S11, EMF-S12, EMF17 and 
 
 | Work | Current result |
 | --- | --- |
-| S21 / S22 / S24 / S23 | Already integrated before this assignment. S21 increment 8 merge `e91a554`, S22 `8de4a75`, S24 `da554b0`, S23 `8eb0bb4`. Both earlier assigned defects were fixed at `d8b681b`; stale queue wording below is historical. |
+| S21 / S22 / S24 / S23 | COMPLETE for engineering scope; integrated before this assignment (Windows only, not pushed, listening NOT TESTED). S21 increments 6/7/8 merges `2a410b6`/`15d661e`/`e91a554`, S22 `8de4a75`, S24 `da554b0`, S23 `8eb0bb4`. Both earlier assigned defects were fixed at `d8b681b`; stale queue wording below is historical. Handoffs: [S21](handoffs/EMF-S21-HANDOFF.md#engine-increments-6-7-and-8-learning-tempo-bridges-audition-panel), [S22](handoffs/EMF-S22-HANDOFF.md), [S24](handoffs/EMF-S24-HANDOFF.md), [S23](handoffs/EMF-S23-HANDOFF.md). Several owner defaults in them await confirmation. Gates (`npm run check`, `npm run check:browser`) exited 0 on main after the S23 merge; later commits `53f36a8`, `97e57be`, `2f8446d` were not covered by that run. |
 | S11 (display S22) | Assigned page/library/history engineering scope complete. Existing breadth retained. [Handoff](handoffs/EMF-S11-HANDOFF.md). |
 | S12 (display S23) | Actual MC source integration complete in both local main targets. [Use/limits](S12_MISSION_CONTROL.md), [handoff](handoffs/EMF-S12-HANDOFF.md). |
 | EMF17 | Coordinator assembled review KEEP after corrections; optional production jobs DEFER. [Review](reviews/EMF_FINAL_ASSEMBLED_REVIEW_20261126.md). |
