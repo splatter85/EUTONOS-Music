@@ -167,14 +167,15 @@ export class DeterministicDj {
   /**
    * S22 increment 4: the DJ-side entry for one engine intent, decided by the caller's gate against Hold, the rack owners,
    * FX off and the decks' grids now, and executed (only if allowed) as the DJ owner through `SmallPlayer.engineEffect()`.
-   * Nothing in this increment calls it automatically: the S24 autonomous stage will; tests and reports call it today.
+   * EMF-S24: the autonomous performer (web/autonomous-performer.ts) calls it only while its booth setting is on; a teaser
+   * runs through `SmallPlayer.engineTeaser()`.
    */
   engineIntent(gate: IntentGate, intent: EngineIntent): IntentJournalEntry {
-    return gate.request(intent, this.intentContext(), action => this.renderer.engineEffect(action));
+    return gate.request(intent, this.intentContext(), action => this.renderer.engineEffect(action), teaser => this.renderer.engineTeaser(teaser));
   }
-  /** S22 increment 4: withdraw a prepared engine intent before it is heard. */
+  /** S22 increment 4: withdraw a prepared engine intent before it is heard (EMF-S24: teasers too). */
   cancelEngineIntent(gate: IntentGate, id: string): IntentJournalEntry {
-    return gate.cancel(id, this.intentContext(), slot => this.renderer.cancelEngineEffect(slot));
+    return gate.cancel(id, this.intentContext(), slot => this.renderer.cancelEngineEffect(slot), side => this.renderer.cancelEngineTeaser(side));
   }
   /** The read-only inputs an intent decision uses. */
   intentContext(): IntentContext {
@@ -182,7 +183,7 @@ export class DeterministicDj {
     const grid = (side: 'a' | 'b') => performance.audible.find(deck => deck.side === side)?.gridSource ?? null;
     return {frame: player.currentFrame, sampleRate: player.sampleRate, hold: this.control.snapshot().requested.hold,
       fxOff: rack?.fxOff ?? false, owners: rack ? {...rack.owners} : {echo: 'dj', reverb: 'dj', riser: 'dj', impact: 'dj'},
-      grids: {a: grid('a'), b: grid('b')}};
+      grids: {a: grid('a'), b: grid('b')}, handover: this.renderer.handoverState(), moves: this.renderer.moveOwners()};
   }
 
   /** Applies to later selections only. A committed transition keeps its original kind. */

@@ -4,7 +4,7 @@
  * phone.css. Every setting has a visible Manual / DJ decides toggle. Touching a control pins it (flips it to Manual) with
  * the value just chosen. The card never stores anything: it renders the settings it is given and reports patches.
  */
-import {EXPLORE_LEVELS, LEARNING_VALUES, PAIR_SEARCH_VALUES, SETTING_LABELS, STRETCH_CHOICES, STYLE_IDS, STYLE_LABELS, WAIT_CHOICES,
+import {AUTONOMOUS_VALUES, EXPLORE_LEVELS, LEARNING_VALUES, PAIR_SEARCH_VALUES, SETTING_LABELS, STRETCH_CHOICES, STYLE_IDS, STYLE_LABELS, WAIT_CHOICES,
   type DjSettings, type SettingKey, type StyleId} from './dj-settings.js';
 
 export interface SettingsCardHandlers {
@@ -18,6 +18,7 @@ const EXPLORE_TEXT: Readonly<Record<string, string>> = {off: 'off (deterministic
 export const DJ_DECIDES: Readonly<Record<SettingKey, string>> = Object.freeze({
   pairSearch: 'off today', explore: 'on, every style equally likely', styles: 'every style may be chosen',
   maxStretch: 'up to 15%', waitBars: 'up to 8 bars', learning: 'on, at most 1 explore draw in 4',
+  autonomousPerformance: 'off',
 });
 const SIMPLE_NOTE: Readonly<Record<SettingKey, string>> = Object.freeze({
   pairSearch: 'Off: the DJ plans at Next. Shadow: it also searches in the background and logs what it would pick. Live: Next uses the search.',
@@ -26,8 +27,10 @@ const SIMPLE_NOTE: Readonly<Record<SettingKey, string>> = Object.freeze({
   maxStretch: 'The most either song may be time-stretched.',
   waitBars: 'How long Next may wait past the requested boundary for a better exit. 0 uses only the requested bar.',
   learning: 'On: your ratings nudge the explore draw (at most 20%), with at most one plain explore draw in four handovers. Off: every handover is a plain explore draw. Never overrides a safety check.',
+  autonomousPerformance: 'On (Auto only): the DJ may add one small effect per song (echo or reverb at a phrase end, a riser or impact into a drop) and rarely a short preview of the next song. Hold or FX off stops it at once. Never a cut.',
 });
 const LEARNING_TEXT: Readonly<Record<string, string>> = {off: 'off (ratings not used)', on: 'on (ratings nudge the draw)'};
+const AUTONOMOUS_TEXT: Readonly<Record<string, string>> = {off: 'off', on: 'on (Auto only, conservative)'};
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, text?: string): HTMLElementTagNameMap[K] {
   const node = document.createElement(tag);
@@ -41,6 +44,7 @@ export class SettingsCard {
   private readonly pair: HTMLSelectElement; private readonly explore: HTMLSelectElement;
   private readonly boxes = new Map<StyleId, HTMLInputElement>();
   private readonly stretch: HTMLSelectElement; private readonly wait: HTMLSelectElement; private readonly learning: HTMLSelectElement;
+  private readonly autonomous: HTMLSelectElement;
   private readonly message: HTMLElement;
   private readonly resetButton: HTMLButtonElement;
   private current: DjSettings | null = null;
@@ -87,6 +91,8 @@ export class SettingsCard {
     row('waitBars', this.wait);
     this.learning = select(`${prefix}-learning`, LEARNING_VALUES, v => LEARNING_TEXT[v] ?? v, 'learning', v => v);
     row('learning', this.learning);
+    this.autonomous = select(`${prefix}-autonomousPerformance`, AUTONOMOUS_VALUES, v => AUTONOMOUS_TEXT[v] ?? v, 'autonomousPerformance', v => v);
+    row('autonomousPerformance', this.autonomous);
     this.resetButton = el('button', 'dj-set-reset', 'Reset to safe defaults'); this.resetButton.type = 'button'; this.resetButton.id = `${prefix}-reset`;
     this.resetButton.addEventListener('click', () => this.handlers.reset());
     this.message = el('p', 'dj-set-message'); this.message.id = `${prefix}-message`; this.message.setAttribute('role', 'status');
@@ -124,5 +130,7 @@ export class SettingsCard {
     mark('pairSearch', SIMPLE_NOTE.pairSearch); mark('explore', SIMPLE_NOTE.explore); mark('styles', SIMPLE_NOTE.styles);
     if (this.learning.value !== String(settings.learning.value)) this.learning.value = String(settings.learning.value);
     mark('maxStretch', SIMPLE_NOTE.maxStretch); mark('waitBars', SIMPLE_NOTE.waitBars); mark('learning', SIMPLE_NOTE.learning);
+    if (this.autonomous.value !== String(settings.autonomousPerformance.value)) this.autonomous.value = String(settings.autonomousPerformance.value);
+    mark('autonomousPerformance', SIMPLE_NOTE.autonomousPerformance);
   }
 }

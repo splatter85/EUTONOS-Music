@@ -159,14 +159,15 @@ test('determinism: the same seed and inputs give the same journal, the record re
   assert.equal(report.length, one.entries.length + 1);
 });
 
-test('no automatic scheduling: the intent module reads no clock and sets no timer, and only the DJ entry calls the gate', async () => {
+test('no automatic scheduling: the intent module reads no clock and sets no timer, and only the DJ entry and the S24 performer use the gate', async () => {
   const root = process.cwd();
   const source = await readFile(join(root, 'web', 'perform-intents.ts'), 'utf8');
   const code = source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
   for (const forbidden of ['setTimeout', 'setInterval', 'requestAnimationFrame', 'Date.now', 'performance.now', 'currentTime', 'Math.random']) {
     assert.ok(!code.includes(forbidden), forbidden);
   }
-  // Outside tests, the gate and the DJ entry are referenced only by the DJ (src/dj.ts) and the module itself.
+  // Outside tests, the gate and the DJ entry are referenced only by the DJ (src/dj.ts), the player's teaser executor types
+  // (src/player.ts, EMF-S24), the S24 performer (web/autonomous-performer.ts), its offline render check and the module itself.
   const users: string[] = [];
   for (const dir of ['src', 'web', 'scripts']) {
     for (const name of await readdir(join(root, dir))) {
@@ -175,5 +176,5 @@ test('no automatic scheduling: the intent module reads no clock and sets no time
       if (/IntentGate|engineIntent\(|perform-intents/.test(text)) users.push(`${dir}/${name}`);
     }
   }
-  assert.deepEqual(users, ['src/dj.ts']);
+  assert.deepEqual(users, ['src/dj.ts', 'src/player.ts', 'web/autonomous-performer.ts', 'scripts/autonomous-browser-check.ts']);
 });
