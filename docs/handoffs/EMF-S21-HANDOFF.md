@@ -2,7 +2,7 @@
 
 **Campaign:** EMF / `campaign-emf-001`
 **Slice:** EMF-S21. Part A is merged into local `main` (campaign record `9010f27`). Part B is built on worker branch `worktree-agent-a129213a9af3c1cec` from `108cafd`; see [Part B](#part-b-trusted-tempo-grids-and-dual-tempo-ramp) at the end.
-**Disposition:** Part B BUILT on its worker branch, pending coordinator review and merge. The slice stays IN PROGRESS until Part B is merged. The Part A text below is kept as it was written at Part A's handoff.
+**Disposition (updated 2026-11-26):** engine increments 1-8 are in local `main` (increment 8 merge `e91a554`); see [Engine increments 6, 7 and 8](#engine-increments-6-7-and-8-learning-tempo-bridges-audition-panel) at the end. Engineering scope is COMPLETE on Windows; **not pushed**; listening NOT TESTED. The sections between here and the end keep the text as written at the time of each earlier handoff, including statements such as "pending coordinator review and merge" that are now historical.
 **Environment:** PC, Windows 11, Node 26, headless Chromium (Playwright).
 **Base / branch:** `work/emf-s21-transitions` from `6b88d25`. Tested source: `4dca83ae786b5b2ebe39817ad27964aeefff3464` (clean tree).
 **Publication:** a local commit on the worker branch only. No merge, no push, no native board change (coordinator-owned).
@@ -385,3 +385,52 @@ macOS and Linux were NOT RUN. Listening is NOT TESTED. The real phone and audio 
 **Not verified.** Listening, a real phone, a real running Music Studio, macOS and Linux (Windows only).
 
 **Next handoff:** coordinator review and merge of both branches (PC).
+
+## Engine increments 6, 7 and 8 (learning, tempo bridges, audition panel)
+
+**Status (2026-11-26):** all three are merged into local `main`; **not pushed**. Windows 11, Node 26, Chromium only. Engineering evidence on synthetic songs; **listening is NOT TESTED**. Contract text lives in [S21 transition planner](../S21_TRANSITION_PLANNER.md) (sections "Learning (engine increment 6)", "Tempo bridges and tails (engine increment 7)", "Audition panel and S24 hooks (engine increment 8)"); the per-section "built on branch ... pending review" lines there are historical.
+
+| Increment | Feature commit | Merge into local main |
+| --- | --- | --- |
+| 6 learning | `23f0c62` | `2a410b6` |
+| 7 tempo bridges and tails | `e6da475` | `15d661e` |
+| 8 audition panel and S24 hooks | `6b06676` | `e91a554` |
+
+### Increment 6, learning (`engine-learning@1`)
+
+- Ratings nudge which already-safe plan is picked; they never decide safety. Rating map `rating-map@1`: love 1, like 0.75, ok 0.4, dislike 0 (a named constant; a change means a new version).
+- Beta posteriors per arm (family, choreography, overlap, entry, tempo) with hierarchical shrinkage (global prior 0.5 strength 2, then parent, arm, tempo band, full context; k = 4). Seeded Thompson draw; a candidate's term is at most +-0.2, so explore weights move at most +-20% and the menu's 0.5 floor still applies. Explore cap: at most 1 plain explore draw in 4 handovers. Cuts are never learned from. Tags move one overlap-preference parameter or become calibration examples.
+- Booth setting `learning` (off or on, DJ decides is on). Snapshot `em.transition-prior.v1` in git-ignored `local/transition-priors/priors.json` (256 KiB cap, deterministic, hashed), rebuilt by the relay after each rating, served read-only at `GET /api/dj/priors`; `npm run transitions:priors` rebuilds, shows or deletes it. Plan records gain an optional `learning` field; the report gains a learning grouping and a "Learner arms" section (arms under 5 ratings print "too small to read").
+- Limits: cap history is per session; shadow pair search does not apply learning; device weighting for low-end tags and key/energy buckets are not implemented; the rating values and the 20% bound are first guesses.
+
+### Increment 7, tempo bridges and tails
+
+- Four route-free keys for large gaps, never a cut: `fallback-beatless-bridge` (8-42%, drum-less measured bars), `fallback-drum-loop-bridge` (17-42%, loops A's drum-heavy bars while ramping to B's tempo), `fallback-reverb-tail` (4% and up; in the ladder only at 17-42%) and `fallback-echo-reset/b-beat` (explore menu and pair search only). Missing evidence means `unavailable`, not a fallback to a cut.
+- Speed limits: native rate 0.8-1.25, WSOLA 0.85-1.15, the loop refuses beyond 0.68x or 1.4375x; plan, record validator, pre-check and renderer each check them. Lead presence tiers (`tempo-bridge@1`); lead over lead refuses. Claims `recipe-claims@3` / `bridge-claims@1` are judged by the unchanged pre-check at the frozen -1 dBTP ceiling. A render above A's peak allowance is refused, never limited.
+- Plan records gain an optional `bridge` field; older records still validate. Measured render-and-check on this PC (16 kHz synthetic): beatless about 1.0 s, drum loop about 0.8 s, reverb tail about 0.35 s.
+- Limits: the bridge render runs on the main thread; the lead estimate is a heuristic proxy unless vocal spans exist; no golden replay rows for bridges (replay fixtures have no suitable sections and replay does not rebuild the outgoing render).
+- Open from this increment: an active booth allow-list does not list the bridge keys and so excludes them, and explore gives each bridge key the default menu weight; whether a drum-loop pitch change is acceptable is an owner question.
+
+### Increment 8, audition panel and S24 hooks
+
+- Audition panel on the Studio set page (`web/engine-audition.ts` `engine-audition@1`, `web/audition-panel.ts`, `#set-audition`): pick two songs or use the current pair, list up to 16 candidates (one per recipe key, no cuts) with exit/entry, score, learned term and claims, then check and play one. The unchanged pre-check judges it; the clip is the evaluator's offline render over the pre-check window, played in a separate preview `AudioContext` that never touches the live master, rack, limiter or phone tap. Ratings (love, like, ok, dislike) go through the live feedback store with mode `manual`, the booth stamp and an audition "why" line, and feed increment 6 learning like live ratings. The live queue, plan and pair-search table are never changed; `src/player.ts` is not edited.
+- Read-only S24 hooks `engine-hooks@1` (`web/engine-hooks.ts`): `engineOpportunities` and `opportunitiesFromTable`, stamped `schedules: false`. At increment 8 nothing called them; S24 later did ([S24 handoff](EMF-S24-HANDOFF.md)).
+- Defaults taken (pending owner confirmation): preview is refused while a set is loading, scheduled, playing or paused; only PASS or WARN candidates are playable (FAIL and unavailable are shown with reasons); the preview clip excludes the effect rack and limiter; exits are taken from the second half of A; hidden-label paired A/B was deferred to S23 ([S23 handoff](EMF-S23-HANDOFF.md)); an audition rating is weighted like a live rating.
+- Limits: the clip covers only the pre-check window; rendering is on the main thread; up to 4 decoded audition songs are held until page hide; on the synthetic 120/120 pair no beatmatched analyzed candidate was auditioned in the browser check; teaser and sweetening data are unvalidated heuristics.
+
+### Verification
+
+| Check | Result | Scope |
+| --- | --- | --- |
+| Increment 8 audition browser check (`scripts/audition-browser-check.ts`) | 10 worker runs, all exit 0 | Chromium and the real pre-check Worker |
+| Increment 7 and 6 Node suites | `tests/tempo-bridges.test.ts`, `tests/engine-learning.test.ts`, `tests/engine-learning-player.test.ts`, `tests/engine-audition.test.ts` pass inside the full suite | Windows |
+| Full Node suite at the S24 merge `da554b0` | 919 of 919 pass | Windows |
+| `npm run check` and `npm run check:browser` after the S23 merge (`8eb0bb4` era) | both exit 0 | Windows 11; later commits `53f36a8`, `97e57be` and `2f8446d` landed after and were not covered by that run |
+
+### NOT TESTED
+
+Listening to any learned choice, bridge or audition clip; whether a bridge or tail sounds musical; physical output; a live `AudioContext` under load; the audition panel clicked by a person; a real phone; real songs through the new paths; Safari, Firefox, macOS and Linux. **macOS/Linux: NOT RUN.**
+
+### Next handoff
+
+**Exactly one next slice:** owner listening and qualification of the integrated build at a stable build point (S10-style, with the [S10 listening scorecard](../S10_LISTENING_SCORECARD.md)): real songs, real device, judging bridges, learned selection and the audition clips by ear. **Still not done:** push, coordinator merge of this handoff, board/RAM/NAV/acceptance updates, listening, real-device checks and other OSes. Follow-on handoffs: [S22](EMF-S22-HANDOFF.md), [S24](EMF-S24-HANDOFF.md), [S23](EMF-S23-HANDOFF.md).
