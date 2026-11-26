@@ -600,3 +600,51 @@ test('auto-start decision: starts on a phone, pauses after the owner turns it of
   assert.equal(step.state.pausedByOwner, false);
   assert.equal(autoStartStep(step.state, {...base, now: 60_000}).start, true);
 });
+
+// S22 increment 4: one phone performance command (fx-off, never fx-on) and a read-only performance status line.
+test('fx-off is the only phone performance command: strict shape, no FX on, no jumps, cues, loops, rolls or effects', () => {
+  assert.deepEqual(parseControlCommand({command: 'fx-off'}), {command: 'fx-off'});
+  for (const bad of [{command: 'fx-off', enabled: false}, {command: 'fx-off', enabled: true}, {command: 'fx-off', side: 'a'}, {command: 'fx-off', kind: 'fx-on'},
+    {command: 'fx-on'}, {command: 'fx-toggle'}, {command: 'fx'}, {command: 'perform', action: {kind: 'fx-off'}},
+    ...['jump', 'cue-trigger', 'cue-set', 'loop', 'roll', 'release', 'live-nudge', 'nudge', 'echo-throw', 'reverb-throw', 'riser', 'impact']
+      .flatMap(kind => [{command: kind}, {command: 'perform', action: {kind, side: 'a'}}])]) {
+    assert.equal(parseControlCommand(bad), null, JSON.stringify(bad));
+  }
+  const status = sanitizeDjStatus({state: 'playing', performance: `Limiter on\u0000 · FX OFF · ${'x'.repeat(400)}`, fxOff: true, canFxOff: 'true'});
+  assert.ok(status);
+  assert.equal(status.performance!.length, STATUS_TEXT_LIMIT);
+  assert.ok(status.performance!.startsWith('Limiter on  · FX OFF'));
+  assert.equal(status.fxOff, true);
+  assert.equal(status.canFxOff, false, 'flags are strict booleans');
+  const older = sanitizeDjStatus({state: 'idle'});
+  assert.deepEqual([older!.performance, older!.fxOff, older!.canFxOff], ['', false, false], 'an older DJ page sends none of it');
+});
+
+test('fx-off crosses the relay to the DJ page with the same guards and limits as every phone command', async t => {
+  const {port, relay: running} = await relay(t);
+  // Guards are unchanged: non-JSON, foreign origin and cross-site are refused before parsing; the size limit applies.
+  assert.equal((await control(port, {command: 'fx-off'}, {'content-type': 'text/plain'})).status, 403);
+  assert.equal((await control(port, {command: 'fx-off'}, {'content-type': 'application/json', origin: 'https://evil.example'})).status, 403);
+  assert.equal((await control(port, {command: 'fx-off'}, {'content-type': 'application/json', 'sec-fetch-site': 'cross-site'})).status, 403);
+  assert.equal((await control(port, {command: 'fx-off', pad: 'x'.repeat(LIMITS.controlBytes)})).status, 413);
+  assert.equal((await control(port, {command: 'fx-off'})).status, 503, 'no DJ connected');
+  const events = await stream(port, '/api/dj/events', djHeaders());
+  await until(() => running.status().dj.connected, 'DJ connected');
+  assert.equal((await control(port, {command: 'fx-off'}, {'content-type': 'application/json', origin: 'https://pc.tail1.ts.net', host: 'pc.tail1.ts.net'})).status, 202);
+  await until(() => events.bytes().toString().includes('"command":"fx-off"'), 'fx-off delivered');
+  assert.match(events.bytes().toString(), /event: command\ndata: \{"command":"fx-off","id":1\}\n\n/);
+  for (const bad of [{command: 'fx-on'}, {command: 'fx-off', enabled: false}, {command: 'jump'}, {command: 'perform', action: {kind: 'echo-throw', side: 'a'}}]) {
+    assert.equal((await control(port, bad)).status, 400, JSON.stringify(bad));
+  }
+  // Status: the performance line and flags reach the phone sanitized and read-only.
+  assert.equal((await http(port, '/api/dj/status', {method: 'POST', headers: djHeaders({'content-type': 'application/json'}),
+    body: JSON.stringify({state: 'playing', performance: 'Limiter on (-1 dBTP) · FX OFF · No loop or roll · Nothing prepared', fxOff: true, canFxOff: false,
+      rack: {owners: {echo: 'you'}}})})).status, 200);
+  const phone = JSON.parse((await http(port, '/api/status', {headers: {host: 'pc.tail1.ts.net'}})).body.toString());
+  assert.equal(phone.dj.status.performance, 'Limiter on (-1 dBTP) · FX OFF · No loop or roll · Nothing prepared');
+  assert.equal(phone.dj.status.fxOff, true);
+  assert.equal(phone.dj.status.canFxOff, false);
+  assert.equal('rack' in phone.dj.status, false, 'unknown status fields are dropped');
+  events.close();
+  await until(() => !running.status().dj.connected, 'DJ disconnect noticed');
+});

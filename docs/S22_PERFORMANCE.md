@@ -313,3 +313,132 @@ There are no phone commands. The phone allowlist and `scripts/phone-relay.ts` ar
 - the Studio FX buttons driven in a browser;
 - the phone stream with the limiter in the path;
 - Safari, Firefox, macOS and Linux.
+
+## Inc 4: phone FX off, performance status and engine intents
+
+**Source files:**
+- New: `web/perform-intents.ts`, `web/phone-performance.ts`.
+- Changed: `web/phone-protocol.ts`, `web/phone.ts`, `web/phone.html`, `web/studio.ts`, `web/app.ts` (refuses the new command), `web/fx-rack.ts` (`cancel`), `src/player.ts` (`cancelEngineEffect`), `src/dj.ts` (the intent entry).
+- Tests: `tests/perform-intents.test.ts`, `tests/phone-performance.test.ts`, additions to `tests/phone-relay.test.ts` and `tests/rack-3b.test.ts`, and a phone-page step in `scripts/phone-browser-check.ts`.
+
+`scripts/phone-relay.ts` is unchanged. No route was added and no guard was touched.
+
+### Phone: one command, read-only status
+
+- **Command.** `{command: 'fx-off'}` is added to the phone allowlist. It takes no other key, so `enabled`, `side` and every other field are refused. It crosses the relay like every phone command: same-origin JSON, the phone Host guard and the 2 KiB control limit, all unchanged. The phone can only turn effects off. There is no phone FX on, and jumps, cues, loops, rolls and effects stay PC-only. The parser refuses all of them, including a `perform` wrapper.
+- **Studio handling.** On the set page, Studio acts only when the rack is active and FX are on. It then sends the same manual `{type: 'perform', action: {kind: 'fx-off'}}` request as the FX off button. It never clicks the toggle, so a repeated or late phone command can never turn FX back on. Otherwise it answers `FX already off`, `ignored: the effect rack is not active` or, on the legacy DJ page, `ignored: FX off needs the Studio set page`.
+- **Status.** The existing DJ status carries three optional fields:
+  - `performance`: plain words, at most 240 characters. It covers the limiter state, FX on or off, the active loop or roll per deck, what is prepared (deck moves and effects) and what is audible. A DJ-owned effect is marked `(DJ)`. Titles, paths and refusal reasons are never included.
+  - `fxOff`: the rack is off.
+  - `canFxOff`: the rack is active and FX are on.
+
+  `sanitizeDjStatus` bounds the text and makes both flags strict booleans. An older DJ page simply sends none of them. `web/phone-performance.ts` builds the line from `snapshot().performance`.
+- **Phone page.** A read-only line sits under Now playing, and an **FX off** button sits beside Next and Auto. The button is hidden unless the DJ page reports these fields. While FX are off it reads *FX: off (turn on at the PC)* and is disabled.
+
+### Engine intents for S24 (`web/perform-intents.ts`)
+
+The module is pure. It reads no clock, sets no timer and draws no unseeded randomness. **Nothing calls it automatically in this increment**; a Node test asserts that only `src/dj.ts` references the gate outside tests. S24 will schedule intents.
+
+| Intent | Becomes (DJ owner) | Default when unspecified |
+| --- | --- | --- |
+| `sweeten-echo` (`beats` 1 or 2, `delay` 0.5 or 0.75) | `echo-throw`, bar-quantized | 1 beat; delay 1/2 or 3/4 beat from the seeded draw |
+| `sweeten-reverb` (`beats` 1 or 2) | `reverb-throw`, bar-quantized | 1 beat |
+| `riser-into-drop` (`bars` 2 or 4) | `riser` ending on a downbeat | 4 bars |
+| `impact-on-downbeat` | `impact` on the next bar line | none |
+| `teaser-cue` (`slot` 0-7) | nothing yet: refused `not-wired` (a playhead move waits for S24 deck arbitration) | off by default |
+
+- **Order of checks.** Each request is checked in this order. The first failing check refuses it, and the rack is not called.
+  1. Shape (`invalid`).
+  2. **Hold** (`held`). Hold suppresses every intent, whatever the policy.
+  3. The **master switch** (`disabled`). It is **off by default**.
+  4. The per-kind switch (`kind-disabled`).
+  5. The teaser (`not-wired`).
+  6. FX off (`fx-off`).
+  7. A **measured grid** on that deck (`no-measured-grid`). Analysis or dossier grids count; a requested pack grid or a stopped deck is refused.
+  8. A **manual lease** on the slot (`manual-owned`).
+  9. The per-set cap (`over-cap`).
+  10. The rate limits (`rate-cap`).
+
+  Only then is the action executed once through `SmallPlayer.engineEffect()`. The rack still has the final word, and its own refusals are mapped to `manual-owned`, `fx-off`, `busy`, `rate-cap`, `over-cap` or `rack`.
+- **Default policy and caps.**
+  - At least 8 s between any two prepared intents.
+  - At most 2 echoes, 2 reverbs, 1 riser and 2 impacts per 60 s.
+  - At most 24 per set.
+  - The teaser is off.
+
+  A policy looser than `INTENT_CAPS` is refused, not clamped: minimum gap ≥ 4 s, window 30-600 s, ≤ 4 per kind, ≤ 64 per set. Rate limits count prepared intents only, including ones later withdrawn.
+- **Withdrawal before audible.** `cancel(id)` asks `SmallPlayer.cancelEngineEffect(slot)`, which calls the new `FxRack.cancel(slot, 'dj')`. A withdrawal is allowed only while at least one render quantum (128 frames) remains before the effect's graph-clock start. The DJ can never withdraw a manual effect (`manual-owned`). The rack withdraws exactly what that effect scheduled:
+  - the send and wet lane automation are restored to their state from before the effect, so an earlier effect's tail is untouched;
+  - the echo's delay and feedback events from the start frame on are removed;
+  - a one-shot is stopped before its start time, so it never plays;
+  - the slot's busy time, lease and riser rate window return to what they were.
+
+  Once an effect has started, the withdrawal is refused (`too-late`) and the effect plays out.
+- **DJ entry.**
+  - `DeterministicDj.engineIntent(gate, intent)` and `cancelEngineIntent(gate, id)` build the read-only `IntentContext` (graph frame, rate, Hold, FX off, rack owners and each audible deck's grid source) and call the gate.
+  - `intentContext()` exposes the same context.
+  - No code path in Studio or in the DJ's own loop calls these methods.
+
+### Record shape `em.perform-intents.v1` (seeded, replayable)
+
+`IntentGate.record()` returns `{schemaVersion, seed, policy, entries}`. Each entry holds:
+- `seq` and an `id` of the form `intent-<seed>-<seq>`;
+- `op`, which is `request` or `cancel`;
+- `frame` and the `intent`;
+- the resolved rack `action`, with seeded defaults filled in;
+- `outcome`, which is `prepared`, `refused` or `cancelled`;
+- `reason` and `detail`;
+- `fx` (slot, start, close and end frames);
+- the decision `context`;
+- the executor's answer in `execution`;
+- `target`, for a cancel.
+
+The only randomness is `intentDraw(seed, seq)`, a mulberry32 step, which picks an unspecified echo delay. `replayIntentRecord(record)` feeds each entry's recorded context and answer back through a fresh gate and must reproduce the entries exactly. Replay assumes the policy was not switched mid-run, because switch changes are not journaled. The journal keeps the latest 512 entries. `intentReport(record)` gives one plain-word line per decision and says that nothing is scheduled automatically.
+
+### Limits
+
+- The intents are a surface only. Nothing is autonomous, and none of it has been listened to.
+- `teaser-cue` is refused until S24.
+- The plan's "pure echo/riser/impact/roll renderers match OfflineAudioContext" acceptance item was **not** done in this increment. No new browser render check was added for intents or for withdrawal.
+- Withdrawal is checked on the Web Audio call recorder only.
+- **Rack observation (not changed here).** When a new echo or reverb is requested while the previous one's tail is still running, but quantized at or after that tail's end, `Lane.setAutomatic` replaces the old curve and drops that wet return to 0 at the request time. The busy check makes this rare, and the tail by then is near its end. It is unchanged from 3b and is noted for S24.
+- WSOLA 0.85-1.15, the -1 dBTP ceiling, pair search (off by default), relay auth and the DJ route allowlist are unchanged.
+
+### Evidence (Windows 11, Node 26, Chromium 151)
+
+- **`tests/perform-intents.test.ts`** (8 tests):
+  - strict shapes;
+  - the default master switch is off, and loose policies are refused;
+  - Hold suppresses every kind, and the off switch stops new intents;
+  - lease, FX off, grid and teaser refusals happen before anything executes, and rack refusals are mapped;
+  - the minimum gap, per-kind window and per-set cap;
+  - withdrawal before the start, and `too-late` after it;
+  - identical journals for the same seed, exact replay of a JSON round-tripped record, and seeds changing only the defaults;
+  - a source scan finds no timers or clocks, and only `src/dj.ts` uses the gate.
+- **`tests/rack-3b.test.ts`** (3 new tests, on the call recorder):
+  - a DJ impact withdrawn before its start is stopped at or before its start time and frees the bus, and a DJ echo withdrawn frees the slot at once;
+  - a started effect is refused;
+  - the DJ cannot withdraw a manual throw, and a manual lease refuses the intent before execution;
+  - through `DeterministicDj`: the master switch, a requested-grid refusal, execution as the `dj` owner, withdrawal, Hold refusal, and no effect appearing as time advances.
+  - The existing phone allowlist test now allows `fx-off` in the protocol file only.
+- **`tests/phone-relay.test.ts`** (2 new tests):
+  - the parser accepts `fx-off` and refuses `fx-on`, `fx-off` with any extra key, and every perform kind;
+  - status sanitising of `performance`, `fxOff` and `canFxOff`;
+  - over the real relay: 403 for non-JSON, a foreign origin and cross-site requests; 413 over the limit; 503 with no DJ; 202 with SSE delivery of `{"command":"fx-off","id":1}`; 400 for the refused shapes;
+  - the performance status reaches the phone sanitized.
+- **`tests/phone-performance.test.ts`** (2 tests):
+  - the line's contents, the 240-character bound and that no reason text leaks;
+  - a source check that Studio's handler is one-way, never clicks the toggle and never turns FX on.
+- **`scripts/phone-browser-check.ts`** (Chromium, mocked status, 390 px phone page):
+  - the FX button stays hidden until the status reports it;
+  - the performance line renders;
+  - a tap posts exactly `{"command":"fx-off"}`;
+  - with FX off, the button shows *FX: off (turn on at the PC)* and is disabled;
+  - FX on is never posted.
+
+**NOT TESTED:**
+- a real phone;
+- listening and physical output;
+- the Studio handler driven end-to-end in a browser (status and command are checked separately);
+- any autonomous use of intents (none exists);
+- Safari, Firefox, macOS and Linux.

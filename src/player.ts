@@ -974,6 +974,22 @@ export class SmallPlayer {
     return this.performRack(action, 'dj', false, (status, reason, fx) => fx ? {status, reason, fx} : {status, reason});
   }
 
+  /**
+   * S22 increment 4: withdraw a DJ-requested effect before it is heard (at least one render quantum before its start on the
+   * graph clock). A manual effect is never withdrawn here (`manual-owned`). Nothing audible changes.
+   */
+  cancelEngineEffect(slot: RackSlot): PerformResult {
+    const rack = this.master?.rack;
+    if (!this.routeFree || !rack) return {status: 'refused', reason: 'rack-disabled: the effect rack is not active.'};
+    this.retireFx();
+    const done = rack.cancel(slot, 'dj');
+    if (done.status === 'refused') return {status: 'refused', reason: `${done.reason}: ${done.detail}`};
+    const at = this.fxMoves.findIndex(move => move.slot === slot && move.owner === 'dj' && move.atFrame === done.atFrame);
+    const fx = at >= 0 ? this.fxMoves.splice(at, 1)[0] : undefined;
+    return fx ? {status: 'cancelled', reason: `The DJ's ${slot} effect was withdrawn before it started.`, fx}
+      : {status: 'cancelled', reason: `The DJ's ${slot} effect was withdrawn before it started.`};
+  }
+
   private retireFx(frame = this.clock.currentFrame): void {
     for (let i = this.fxMoves.length - 1; i >= 0; i--) if (this.fxMoves[i]!.endFrame <= frame) this.fxMoves.splice(i, 1);
   }

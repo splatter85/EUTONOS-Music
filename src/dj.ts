@@ -7,6 +7,7 @@ import {compilePhrase, type S01PhraseState} from './phrase-plan.js';
 import type {ClockStamp} from './playable-source.js';
 import {SET_BOUNDARY_BARS, SmallPlayer, type PlayerSnapshot, type SetBoundary} from './player.js';
 import type {MixPlannerOptions} from './mix-planner.js';
+import type {EngineIntent, IntentContext, IntentGate, IntentJournalEntry} from '../web/perform-intents.js';
 
 export type DjExecutionStatus = 'pending' | 'queued' | 'scheduled' | 'started' | 'completed'
   | 'applied' | 'cancelled' | 'superseded' | 'no-match' | 'blocked' | 'failed' | 'rejected';
@@ -162,6 +163,27 @@ export class DeterministicDj {
   }
 
   setVolume(value: number): void { this.renderer.setVolume(value); }
+
+  /**
+   * S22 increment 4: the DJ-side entry for one engine intent, decided by the caller's gate against Hold, the rack owners,
+   * FX off and the decks' grids now, and executed (only if allowed) as the DJ owner through `SmallPlayer.engineEffect()`.
+   * Nothing in this increment calls it automatically: the S24 autonomous stage will; tests and reports call it today.
+   */
+  engineIntent(gate: IntentGate, intent: EngineIntent): IntentJournalEntry {
+    return gate.request(intent, this.intentContext(), action => this.renderer.engineEffect(action));
+  }
+  /** S22 increment 4: withdraw a prepared engine intent before it is heard. */
+  cancelEngineIntent(gate: IntentGate, id: string): IntentJournalEntry {
+    return gate.cancel(id, this.intentContext(), slot => this.renderer.cancelEngineEffect(slot));
+  }
+  /** The read-only inputs an intent decision uses. */
+  intentContext(): IntentContext {
+    const player = this.sync(), performance = player.performance, rack = performance.rack;
+    const grid = (side: 'a' | 'b') => performance.audible.find(deck => deck.side === side)?.gridSource ?? null;
+    return {frame: player.currentFrame, sampleRate: player.sampleRate, hold: this.control.snapshot().requested.hold,
+      fxOff: rack?.fxOff ?? false, owners: rack ? {...rack.owners} : {echo: 'dj', reverb: 'dj', riser: 'dj', impact: 'dj'},
+      grids: {a: grid('a'), b: grid('b')}};
+  }
 
   /** Applies to later selections only. A committed transition keeps its original kind. */
   setHandoff(mode: DjHandoff): void {

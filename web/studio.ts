@@ -44,6 +44,7 @@ import {DjSourcesStore} from './dj-sources-store.js';
 import {SourcesCard} from './dj-sources-ui.js';
 import {songSourceText, stampOfSong, type PairSourceStamp, type PoolSong} from './dj-sources.js';
 import {phoneTransition as basePhoneTransition} from './phone-transition.js';
+import {phonePerformance} from './phone-performance.js';
 /**
  * Part B: the phone handover card with the mix-structure@1 position ("leaves in the breakdown at bar 33,
  * enters Hazy Harbor at its first drop (bar 17)") and which candidates were tried first and why. Added here
@@ -877,6 +878,16 @@ function runPhoneCommand(command: PhoneCommand): string {
       if (want === autoOn) return `auto already ${autoOn ? 'on' : 'off'}`;
       setAutoEnabled(want); return `auto ${want ? 'on' : 'off'}`;
     }
+    case 'fx-off': {
+      // S22 increment 4: the phone may only turn the whole rack OFF, through the same manual perform path as Studio's
+      // FX off button. It is never a toggle, so a repeated or late command can never turn effects back on.
+      if (!isSet || !djPlayer) return 'ignored: FX off needs the Studio set page';
+      const rack = djPlayer.snapshot().performance.rack;
+      if (!rack || rack.status !== 'active') return 'ignored: the effect rack is not active';
+      if (rack.fxOff) return 'FX already off';
+      void send({type: 'perform', action: {kind: 'fx-off'}}).then(() => { renderDj(); });
+      return 'FX off requested';
+    }
   }
 }
 const gate = new AudioGate(() => djPlayer?.context.resume());
@@ -908,7 +919,8 @@ const phoneStream = isSet ? new PhoneStream({
       canHandoff: false, auto: autoOn, canAuto: !!loaded,
       queue: queue.slice(0, QUEUE_LIMIT).map(entry => ({id: entry.trackId, title: titleOf(entry.trackId)})),
       nextStatus, canSetNext: queue.length > 0, analysis: dossiers?.text() ?? '',
-      transitionNext: info && player?.transition !== 'complete' ? info : null, transitionLast: lastTransitionForPhone()};
+      transitionNext: info && player?.transition !== 'complete' ? info : null, transitionLast: lastTransitionForPhone(),
+      ...phonePerformance(player?.performance)};
   },
 }, phoneRelay, phoneToken, () => { renderPhoneStream(); }) : null;
 const phoneAuto = phoneStream && phoneToken ? new PhoneAutoStart(phoneRelay, phoneToken, phoneStream, () => loaded !== null, () => { renderPhoneStream(); }) : null;

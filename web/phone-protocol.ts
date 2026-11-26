@@ -25,7 +25,12 @@ export type PhoneCommand =
    * phone sends only the rating, optional reason tags and note. `planId` (optional) is the plan the phone
    * was showing: if the last transition has changed since, the DJ page refuses instead of rating the wrong one.
    */
-  | {readonly command: 'rate'; readonly rating: FeedbackRating; readonly tags: readonly FeedbackTag[]; readonly note?: string; readonly planId?: string};
+  | {readonly command: 'rate'; readonly rating: FeedbackRating; readonly tags: readonly FeedbackTag[]; readonly note?: string; readonly planId?: string}
+  /**
+   * S22 increment 4: turn the whole effect rack OFF (Studio set page only). It only ever turns effects off: there is no
+   * phone FX on, and the phone can never trigger jumps, cues, loops, rolls or effects (those stay on the PC).
+   */
+  | {readonly command: 'fx-off'};
 
 /** A song id as it may cross the relay: short, printable, no path separators. */
 export const SONG_ID_PATTERN = /^[A-Za-z0-9._:-]{1,120}$/;
@@ -44,7 +49,7 @@ function onlyKeys(value: Record<string, unknown>, allowed: readonly string[]): b
 export function parseControlCommand(value: unknown): PhoneCommand | null {
   if (!isRecord(value)) return null;
   switch (value.command) {
-    case 'play': case 'stop': case 'next':
+    case 'play': case 'stop': case 'next': case 'fx-off':
       return onlyKeys(value, ['command']) ? {command: value.command} : null;
     case 'hold': case 'auto':
       if (!onlyKeys(value, ['command', 'enabled'])) return null;
@@ -106,6 +111,14 @@ export interface DjStatus {
   /** The upcoming handover and the last one played, in plain words (Studio set page only). */
   readonly transitionNext?: TransitionInfo | null;
   readonly transitionLast?: TransitionInfo | null;
+  /**
+   * S22 increment 4, read-only: the performance state in plain words (rack and limiter, FX off, loop/roll active, what is
+   * prepared and what is audible), bounded like every text field. `fxOff` says the rack is off; `canFxOff` is true only when
+   * the Studio set page would honour `fx-off` now. All optional so an older DJ page still works.
+   */
+  readonly performance?: string;
+  readonly fxOff?: boolean;
+  readonly canFxOff?: boolean;
 }
 /** Plain-word handover summary; every field is a bounded string, empty when unknown. */
 export interface TransitionInfo {
@@ -129,8 +142,10 @@ export interface QueueItem { readonly id: string; readonly title: string }
 export const QUEUE_LIMIT = 16;
 
 export const STATUS_TEXT_LIMIT = 240;
-const textFields = ['state', 'now', 'next', 'detail', 'status', 'requested', 'execution', 'lastCommand', 'nextStatus', 'analysis'] as const;
-const flagFields = ['hold', 'canPlay', 'canStop', 'canNext', 'canHold', 'canHandoff', 'auto', 'canAuto', 'canSetNext'] as const;
+const textFields = ['state', 'now', 'next', 'detail', 'status', 'requested', 'execution', 'lastCommand', 'nextStatus', 'analysis',
+  'performance'] as const;
+const flagFields = ['hold', 'canPlay', 'canStop', 'canNext', 'canHold', 'canHandoff', 'auto', 'canAuto', 'canSetNext',
+  'fxOff', 'canFxOff'] as const;
 
 function text(value: unknown): string {
   if (typeof value !== 'string') return '';

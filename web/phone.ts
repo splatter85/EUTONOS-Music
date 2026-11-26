@@ -23,6 +23,7 @@ const nextSong = element<HTMLButtonElement>('next-song');
 const hold = element<HTMLButtonElement>('hold');
 const handoff = element<HTMLSelectElement>('handoff');
 const auto = element<HTMLButtonElement>('auto');
+const fxOff = element<HTMLButtonElement>('fx-off');
 const connection = element('connection');
 const picker = element<HTMLDetailsElement>('picker');
 const pickerList = element<HTMLUListElement>('picker-list');
@@ -197,6 +198,8 @@ play.addEventListener('click', pressPlay);
 nextSong.addEventListener('click', () => { void send({command: 'next'}); });
 hold.addEventListener('click', () => { void send({command: 'hold', enabled: !(latest?.dj.status?.hold ?? false)}); });
 auto.addEventListener('click', () => { void send({command: 'auto', enabled: !(latest?.dj.status?.auto ?? false)}); });
+// S22 increment 4: the phone can only turn effects OFF (never on, never trigger one); FX on stays on the PC.
+fxOff.addEventListener('click', () => { void send({command: 'fx-off'}); });
 handoff.addEventListener('focus', () => { handoffEditing = true; });
 handoff.addEventListener('blur', () => { handoffEditing = false; });
 handoff.addEventListener('change', () => {
@@ -308,6 +311,12 @@ function render(): void {
   auto.setAttribute('aria-pressed', String(dj?.auto ?? false));
   auto.textContent = dj?.auto ? 'Auto: on' : 'Auto';
   if (!handoffEditing && dj?.handoff && handoff.value !== dj.handoff) handoff.value = dj.handoff;
+  // S22 increment 4: read-only performance line and the FX off button (Studio set page only; older pages send neither).
+  setText('performance', dj?.performance ?? '');
+  fxOff.hidden = !dj?.canFxOff && !dj?.fxOff;
+  fxOff.disabled = !connected || !dj?.canFxOff;
+  fxOff.setAttribute('aria-pressed', String(dj?.fxOff ?? false));
+  fxOff.textContent = dj?.fxOff ? 'FX: off (turn on at the PC)' : 'FX off';
 }
 
 /** Joins or leaves the live sound as the DJ's real state changes (see audioPlan). */

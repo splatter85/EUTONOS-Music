@@ -138,6 +138,20 @@ interface RackGraph {
 const refuse = (reason: RackRefusalReason, detail: string): RackRefusal => ({status: 'refused', reason, detail});
 const message = (error: unknown): string => error instanceof Error ? error.message : String(error);
 const frameNow = (context: BaseAudioContext): number => Math.ceil(context.currentTime * context.sampleRate);
+/** One render quantum: a withdrawal must land at least this far before the effect starts. */
+const CANCEL_GUARD_FRAMES = 128;
+interface ScheduledEffect {
+  readonly owner: RackOwner; readonly atFrame: number;
+  /** Busy and lease values from before this effect, restored on withdrawal. */
+  readonly busyBefore: number | undefined; readonly leaseBefore: number | undefined;
+  /** Withdraws exactly what this effect scheduled (lane automation restored, one-shot never started). */
+  readonly undo: () => void;
+  readonly riserStart?: number;
+}
+type LaneState = ReturnType<Lane['automaticState']>;
+const restoreLane = (lane: Lane, state: LaneState): void => {
+  lane.setAutomatic(state ? state.points : null, state?.at ?? 0);
+};
 
 /** Frames for the echo tail to decay 80 dB after the send closes, capped at 8 s. */
 export function echoTailFrames(delayFrames: number, feedback: number, rate: number): number {
@@ -165,6 +179,8 @@ export class FxRack {
   private readonly busy = new Map<RackSlot, number>();
   private readonly riserStarts: {start: number; window: number}[] = [];
   private readonly playing = new Set<AudioBufferSourceNode>();
+  /** S22 increment 4: what each slot's latest effect scheduled, so a not-yet-started effect can be withdrawn exactly. */
+  private readonly scheduled = new Map<RackSlot, ScheduledEffect>();
 
   static async create(context: BaseAudioContext, destination: AudioNode, options: FxRackOptions = {}): Promise<FxRack> {
     let load: LimiterLoad;
@@ -365,6 +381,8 @@ export class FxRack {
       const closeRel = Math.round(r.beats * 60 / r.bpm * rate), tail = echoTailFrames(delayFrames, feedback, rate);
       const endRel = closeRel + tail, graph = this.graph!, at = r.atFrame / rate;
       const touched: Lane[] = [];
+      const laneBefore: [Lane, LaneState][] = [[sends.echo, sends.echo.automaticState()], [graph.echoWet, graph.echoWet.automaticState()]];
+      const busyBefore = this.busy.get('echo'), leaseBefore = this.leases.get('echo');
       try {
         graph.delay.delayTime.setValueAtTime(delayFrames / rate, at);
         graph.loop.frequency.setValueAtTime(lowPassHz, at);
@@ -382,6 +400,12 @@ export class FxRack {
       }
       const endFrame = r.atFrame + endRel;
       this.busy.set('echo', endFrame); this.lease('echo', r.owner, endFrame);
+      this.scheduled.set('echo', {owner: r.owner, atFrame: r.atFrame, busyBefore, leaseBefore, undo: () => {
+        for (const param of [graph.delay.delayTime, graph.loop.frequency, graph.feedback.gain]) param.cancelScheduledValues(at);
+        // The send and wet return were closed before `at`, so the loop is silent; keep its feedback at rest.
+        graph.feedback.gain.setValueAtTime(0, at);
+        for (const [lane, state] of laneBefore) restoreLane(lane, state);
+      }});
       return {status: 'prepared', slot: 'echo', owner: r.owner, atFrame: r.atFrame, closeFrame: r.atFrame + closeRel, endFrame,
         detail: {delayFrames, tailFrames: tail, feedback, wet}};
     } catch (error) { return refuse('native-failure', message(error)); }
@@ -399,6 +423,8 @@ export class FxRack {
       const graph = this.graph!, closeRel = Math.round(r.beats * 60 / r.bpm * rate);
       const endRel = closeRel + Math.min(graph.irFrames, Math.round(FX_RACK_LIMITS.maxTailSeconds * rate));
       const touched: Lane[] = [];
+      const laneBefore: [Lane, LaneState][] = [[sends.reverb, sends.reverb.automaticState()], [graph.reverbWet, graph.reverbWet.automaticState()]];
+      const busyBefore = this.busy.get('reverb'), leaseBefore = this.leases.get('reverb');
       try {
         touched.push(sends.reverb); sends.reverb.setAutomatic(this.sendPoints(closeRel), r.atFrame);
         touched.push(graph.reverbWet); graph.reverbWet.setAutomatic(this.wetPoints(wet, endRel), r.atFrame);
@@ -408,6 +434,9 @@ export class FxRack {
       }
       const endFrame = r.atFrame + endRel;
       this.busy.set('reverb', endFrame); this.lease('reverb', r.owner, endFrame);
+      this.scheduled.set('reverb', {owner: r.owner, atFrame: r.atFrame, busyBefore, leaseBefore, undo: () => {
+        for (const [lane, state] of laneBefore) restoreLane(lane, state);
+      }});
       return {status: 'prepared', slot: 'reverb', owner: r.owner, atFrame: r.atFrame, closeFrame: r.atFrame + closeRel, endFrame,
         detail: {tailFrames: endRel - closeRel, wet}};
     } catch (error) { return refuse('native-failure', message(error)); }
@@ -433,9 +462,11 @@ export class FxRack {
       let rendered: FxBuffer;
       try { rendered = renderNoiseRiser({sampleRate: rate, bpm: r.bpm, bars: r.bars as 2 | 4 | 8, seed: r.seed, peakDbfs: peak}); }
       catch (error) { return refuse('invalid', message(error)); }
-      const played = this.playOneShot(rendered, start, this.graph!.riserIn); if (played) return played;
+      const leaseBefore = this.leases.get('riser'), busyBefore = this.busy.get('riser');
+      const played = this.playOneShot(rendered, start, this.graph!.riserIn); if (!('node' in played)) return played;
       this.riserStarts.push({start, window});
       this.lease('riser', r.owner, r.endFrame);
+      this.scheduled.set('riser', {owner: r.owner, atFrame: start, busyBefore, leaseBefore, riserStart: start, undo: () => this.unplay(played.node)});
       return {status: 'prepared', slot: 'riser', owner: r.owner, atFrame: start, closeFrame: r.endFrame, endFrame: r.endFrame,
         detail: {frames, truePeak: rendered.truePeak}};
     } catch (error) { return refuse('native-failure', message(error)); }
@@ -451,15 +482,17 @@ export class FxRack {
       let rendered: FxBuffer;
       try { rendered = renderImpact({sampleRate: rate, seed: r.seed, seconds, peakDbfs: peak}); }
       catch (error) { return refuse('invalid', message(error)); }
-      const played = this.playOneShot(rendered, r.atFrame, this.graph!.impactIn); if (played) return played;
+      const busyBefore = this.busy.get('impact'), leaseBefore = this.leases.get('impact');
+      const played = this.playOneShot(rendered, r.atFrame, this.graph!.impactIn); if (!('node' in played)) return played;
       const endFrame = r.atFrame + rendered.frames;
       this.busy.set('impact', endFrame); this.lease('impact', r.owner, endFrame);
+      this.scheduled.set('impact', {owner: r.owner, atFrame: r.atFrame, busyBefore, leaseBefore, undo: () => this.unplay(played.node)});
       return {status: 'prepared', slot: 'impact', owner: r.owner, atFrame: r.atFrame, closeFrame: endFrame, endFrame,
         detail: {frames: rendered.frames, truePeak: rendered.truePeak}};
     } catch (error) { return refuse('native-failure', message(error)); }
   }
 
-  private playOneShot(rendered: FxBuffer, startFrame: number, input: AudioNode): RackRefusal | null {
+  private playOneShot(rendered: FxBuffer, startFrame: number, input: AudioNode): RackRefusal | {node: AudioBufferSourceNode} {
     const context = this.context;
     let source: AudioBufferSourceNode | null = null;
     try {
@@ -471,12 +504,43 @@ export class FxRack {
       node.onended = () => { this.playing.delete(node); try { node.disconnect(); } catch { /* already */ } };
       source.start(startFrame / context.sampleRate);
       this.playing.add(source);
-      return null;
+      return {node: source};
     } catch (error) {
       try { source?.disconnect(); } catch { /* not connected */ }
       return refuse('native-failure', message(error));
     }
   }
+  /** A one-shot that has not started yet: stopping it before its start time means it never plays. */
+  private unplay(node: AudioBufferSourceNode): void {
+    this.playing.delete(node);
+    try { node.stop(); } catch { /* already stopped */ }
+    try { node.disconnect(); } catch { /* already disconnected */ }
+  }
+
+  /**
+   * S22 increment 4: withdraw the slot's prepared effect before anything of it is heard. Allowed only for the owner that
+   * scheduled it (the DJ cannot withdraw a manual effect) and only while at least one render quantum remains before its
+   * start; the slot's busy time and lease return to what they were. Nothing audible is touched: lane automation from an
+   * earlier effect is restored exactly, and a one-shot that never started never plays.
+   */
+  cancel(slot: RackSlot, owner: RackOwner): {status: 'cancelled'; slot: RackSlot; atFrame: number} | RackRefusal {
+    if (this.released) return refuse('rack-disabled', 'Rack is released.');
+    if (this.disabled !== null) return refuse('rack-disabled', this.disabled);
+    const effect = this.scheduled.get(slot), now = frameNow(this.context);
+    if (!effect || effect.atFrame <= now) return refuse('invalid', `Nothing prepared in the ${slot} slot.`);
+    if (effect.owner !== owner) return refuse('manual-owned', `The ${slot} effect was requested by ${effect.owner === 'you' ? 'you' : 'the DJ'}.`);
+    if (effect.atFrame - now < CANCEL_GUARD_FRAMES) return refuse('too-soon', `The ${slot} effect starts within one render quantum.`);
+    try { effect.undo(); } catch (error) { return refuse('native-failure', message(error)); }
+    if (effect.busyBefore === undefined) this.busy.delete(slot); else this.busy.set(slot, effect.busyBefore);
+    if (effect.leaseBefore === undefined) this.leases.delete(slot); else this.leases.set(slot, effect.leaseBefore);
+    if (effect.riserStart !== undefined) {
+      const at = this.riserStarts.findIndex(entry => entry.start === effect.riserStart);
+      if (at >= 0) this.riserStarts.splice(at, 1);
+    }
+    this.scheduled.delete(slot);
+    return {status: 'cancelled', slot, atFrame: effect.atFrame};
+  }
+
   /** Lanes the rack schedules; FX off forces every one closed. */
   private allLanes(): Lane[] {
     const graph = this.graph;
@@ -500,7 +564,7 @@ export class FxRack {
       } catch { /* best effort */ }
     }
     for (const source of this.playing) { try { source.stop(silentBy / rate); } catch { /* already stopped */ } }
-    this.busy.clear(); this.leases.clear();
+    this.busy.clear(); this.leases.clear(); this.scheduled.clear();
     return silentBy;
   }
 
@@ -537,7 +601,7 @@ export class FxRack {
     if (this.released) return;
     this.released = true;
     for (const source of this.playing) { try { source.stop(); } catch { /* already */ } try { source.disconnect(); } catch { /* already */ } }
-    this.playing.clear();
+    this.playing.clear(); this.scheduled.clear();
     for (const id of [...this.sources.keys()]) this.disconnectSource(id);
     for (const node of this.graph?.nodes ?? []) { try { node.disconnect(); } catch { /* already */ } }
     try { this.limiter?.disconnect(); } catch { /* already */ }
