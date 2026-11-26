@@ -28,7 +28,24 @@ export type PerformAction =
   | { readonly kind: 'roll'; readonly side: 'a' | 'b'; readonly division: number }
   | { readonly kind: 'release'; readonly side: 'a' | 'b' }
   | { readonly kind: 'live-nudge'; readonly side: 'a' | 'b'; readonly steps: -1 | 1 }
-  | { readonly kind: 'live-nudge-reset'; readonly side: 'a' | 'b' };
+  | { readonly kind: 'live-nudge-reset'; readonly side: 'a' | 'b' }
+  // S22 increment 3b (additive): beat-synced effect rack throws and one-shots, and FX off / on (no side: the whole rack).
+  | { readonly kind: 'echo-throw'; readonly side: 'a' | 'b'; readonly beats: number; readonly delay: number; readonly quantize: 'beat' | 'bar' }
+  | { readonly kind: 'reverb-throw'; readonly side: 'a' | 'b'; readonly beats: number; readonly quantize: 'beat' | 'bar' }
+  | { readonly kind: 'riser'; readonly side: 'a' | 'b'; readonly bars: number }
+  | { readonly kind: 'impact'; readonly side: 'a' | 'b'; readonly quantize: 'beat' | 'bar' }
+  | { readonly kind: 'fx-off' }
+  | { readonly kind: 'fx-on' };
+/** S22 increment 3b: the rack actions (they never move a playhead). */
+export type RackPerformAction = Extract<PerformAction, { kind: 'echo-throw' | 'reverb-throw' | 'riser' | 'impact' | 'fx-off' | 'fx-on' }>;
+export type DeckPerformAction = Exclude<PerformAction, RackPerformAction>;
+export const RACK_PERFORM_KINDS = ['echo-throw', 'reverb-throw', 'riser', 'impact', 'fx-off', 'fx-on'] as const;
+export const isRackPerformAction = (action: PerformAction): action is RackPerformAction =>
+  (RACK_PERFORM_KINDS as readonly string[]).includes(action.kind);
+/** S22 increment 3b: throw lengths (whole beats the send stays open), echo delays (beat fractions), riser lengths (bars). */
+export const PERFORM_THROW_BEATS = [1, 2, 4, 8] as const;
+export const PERFORM_ECHO_DELAYS = [0.25, 0.5, 0.75, 1] as const;
+export const PERFORM_RISER_BARS = [2, 4, 8] as const;
 export const PERFORM_JUMP_BEATS = [1, 2, 4, 8, 16] as const;
 /** S22 increment 2b: slip loop lengths in beats, and beat roll divisions (1/2, 1/4, 1/8 beat). */
 export const PERFORM_LOOP_BEATS = [0.5, 1, 2, 4] as const;
@@ -111,6 +128,7 @@ const slot = (v: unknown): boolean => typeof v === 'number' && Number.isInteger(
 export function validPerformAction(value: unknown): value is PerformAction {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
   const a = value as Record<string, unknown>, keys = Object.keys(a).sort().join(',');
+  if (a.kind === 'fx-off' || a.kind === 'fx-on') return keys === 'kind';
   if (a.side !== 'a' && a.side !== 'b') return false;
   switch (a.kind) {
     case 'jump': return keys === 'beats,kind,quantize,side' && typeof a.beats === 'number' && Number.isInteger(a.beats)
@@ -124,6 +142,12 @@ export function validPerformAction(value: unknown): value is PerformAction {
       && ['beat', 'bar', 'off'].includes(a.quantize as string);
     case 'roll': return keys === 'division,kind,side' && (PERFORM_ROLL_DIVISIONS as readonly unknown[]).includes(a.division);
     case 'release': case 'live-nudge-reset': return keys === 'kind,side';
+    case 'echo-throw': return keys === 'beats,delay,kind,quantize,side' && (PERFORM_THROW_BEATS as readonly unknown[]).includes(a.beats)
+      && (PERFORM_ECHO_DELAYS as readonly unknown[]).includes(a.delay) && (a.quantize === 'beat' || a.quantize === 'bar');
+    case 'reverb-throw': return keys === 'beats,kind,quantize,side' && (PERFORM_THROW_BEATS as readonly unknown[]).includes(a.beats)
+      && (a.quantize === 'beat' || a.quantize === 'bar');
+    case 'riser': return keys === 'bars,kind,side' && (PERFORM_RISER_BARS as readonly unknown[]).includes(a.bars);
+    case 'impact': return keys === 'kind,quantize,side' && (a.quantize === 'beat' || a.quantize === 'bar');
     default: return false;
   }
 }

@@ -1,13 +1,15 @@
 /**
  * S22 increment 1: Studio's performance row for each deck (beat jump, quantize, grid nudge) and the
  * requested / prepared / audible readout. Increment 2b adds hot cue pads 1-8 (play / set / clear), slip loops,
- * beat rolls, release and the live nudge, with the loop's shadow position shown. Gestures go through the DJ as manual `perform` requests; this file never
+ * beat rolls, release and the live nudge, with the loop's shadow position shown. Increment 3b adds the FX row: echo and
+ * reverb throws, noise riser, impact and FX off/on through the effect rack, with the limiter state and refusals shown. Gestures go through the DJ as manual `perform` requests; this file never
  * schedules audio. The per-song grid nudge is saved through the hot cue store (PC file when the relay is connected,
  * otherwise this browser only). Listening is NOT TESTED.
  */
-import {PERFORM_CUE_SLOTS, PERFORM_LOOP_BEATS, PERFORM_ROLL_DIVISIONS, type PerformAction} from '../src/control.js';
+import {PERFORM_CUE_SLOTS, PERFORM_ECHO_DELAYS, PERFORM_LOOP_BEATS, PERFORM_RISER_BARS, PERFORM_ROLL_DIVISIONS, PERFORM_THROW_BEATS,
+  type PerformAction} from '../src/control.js';
 import type {AudioAsset} from '../src/pack-types.js';
-import type {PerformanceSnapshot, PreparedMove, SmallPlayer} from '../src/player.js';
+import type {FxMove, PerformanceSnapshot, PreparedMove, RackSnapshot, SmallPlayer} from '../src/player.js';
 import type {HotCueStore} from './hot-cue-store.js';
 import {JUMP_BEATS, QUANTIZE_UNITS, type DossierGridHint, type QuantizeUnit} from './transport-map.js';
 
@@ -37,6 +39,24 @@ interface DeckRow {back: HTMLButtonElement; forward: HTMLButtonElement; cancel: 
 type CueMode = 'auto' | 'set' | 'clear';
 const CUE_MODE_TEXT: Readonly<Record<CueMode, string>> = {auto: 'play (set if empty)', set: 'set at playhead', clear: 'clear'};
 const beatsText = (beats: number): string => beats === 0.5 ? '½' : String(beats);
+const DELAY_TEXT: Readonly<Record<number, string>> = {0.25: '1/4 beat', 0.5: '1/2 beat', 0.75: '3/4 beat', 1: '1 beat'};
+const FX_NAMES: Readonly<Record<FxMove['kind'], string>> = {'echo-throw': 'Echo throw', 'reverb-throw': 'Reverb throw', riser: 'Riser', impact: 'Impact'};
+
+/** Plain-language state of the effect rack and the master limiter. */
+export function describeRack(rack: RackSnapshot | null, sampleRate: number, currentFrame: number): string {
+  if (!rack) return 'Effects: not available outside a set.';
+  const limiter = rack.status === 'active'
+    ? `Limiter: active, ceiling ${rack.ceilingDbtp} dBTP, ${(1000 * rack.latencyFrames / sampleRate).toFixed(1)} ms delay on every path (readouts compensate it).`
+    : rack.status === 'loading' ? 'Limiter: loading…' : `Limiter and effects: disabled (${rack.disabledReason ?? 'unknown'}); the dry path plays unchanged.`;
+  const s = (frame: number): string => Math.max(0, (frame - currentFrame) / sampleRate).toFixed(2) + ' s';
+  const list = (moves: readonly FxMove[], starts: boolean): string => moves.map(m =>
+    `${FX_NAMES[m.kind]} (deck ${m.side.toUpperCase()}) ${starts ? 'starts in ' + s(m.atFrame) : 'ends in ' + s(m.endFrame)}`).join('; ');
+  const leased = (Object.entries(rack.owners) as [string, string][]).filter(([, owner]) => owner === 'you').map(([slot]) => slot);
+  return [limiter, rack.fxOff ? 'FX OFF: every effect is silent and new effects are refused until FX on.' : '',
+    rack.prepared.length ? `Prepared: ${list(rack.prepared, true)}.` : 'Prepared: none.',
+    rack.audible.length ? `Audible: ${list(rack.audible, false)}.` : 'Audible: none.',
+    leased.length ? `Held by you (the DJ cannot use them until they end): ${leased.join(', ')}.` : ''].filter(Boolean).join(' ');
+}
 
 /** Plain-language description of one prepared move (seconds on the song's own timeline). */
 export function describeMove(move: PreparedMove, sampleRate: number): string {
@@ -62,6 +82,10 @@ export class PerformControls {
   private readonly loadedOffsets = new Set<string>();
   private readonly askedDossiers = new Set<string>();
   private playerSeen: SmallPlayer | null = null;
+  /** Increment 3b: the FX row. */
+  private readonly fx: {deck: HTMLSelectElement; delay: HTMLSelectElement; beats: HTMLSelectElement; bars: HTMLSelectElement;
+    quantize: HTMLSelectElement; echo: HTMLButtonElement; reverb: HTMLButtonElement; riser: HTMLButtonElement; impact: HTMLButtonElement;
+    off: HTMLButtonElement; status: HTMLElement};
 
   constructor(private readonly options: PerformControlsOptions) {
     const {host} = options;
@@ -136,8 +160,51 @@ export class PerformControls {
       host.append(line, cueLine, loopLine, readout, loopReadout);
       this.rows.set(side, {back, forward, cancel, earlier, later, audible, prepared, pads, loops, rolls, release, liveBack, liveAhead, liveReset, loopReadout});
     }
+    this.fx = this.buildFxRow(host);
     this.requested = el('p', 'dim'); this.requested.id = 'perform-requested'; this.requested.setAttribute('role', 'status');
     host.append(this.requested);
+  }
+
+  /** Increment 3b: echo / reverb throws, riser, impact and FX off, synced to the chosen deck's grid. */
+  private buildFxRow(host: HTMLElement): PerformControls['fx'] {
+    const select = (id: string, label: string, options: readonly (readonly [string, string])[], chosen: string): [HTMLLabelElement, HTMLSelectElement] => {
+      const wrap = el('label', '', label), node = el('select'); node.id = id; node.autocomplete = 'off';
+      for (const [value, text] of options) { const o = el('option', '', text); o.value = value; o.selected = value === chosen; node.append(o); }
+      wrap.append(node); return [wrap, node];
+    };
+    const [deckL, deck] = select('perform-fx-deck', 'Sync to', [['a', 'Deck A'], ['b', 'Deck B']], 'a');
+    const [delayL, delay] = select('perform-fx-delay', 'Echo delay', PERFORM_ECHO_DELAYS.map(d => [String(d), DELAY_TEXT[d]!] as const), '0.75');
+    const [beatsL, beats] = select('perform-fx-beats', 'Throw length', PERFORM_THROW_BEATS.map(b => [String(b), `${b} beat${b === 1 ? '' : 's'}`] as const), '2');
+    const [barsL, bars] = select('perform-fx-riser-bars', 'Riser length', PERFORM_RISER_BARS.map(b => [String(b), `${b} bars`] as const), '4');
+    const [quantL, quantize] = select('perform-fx-quantize', 'FX quantize', [['beat', 'next beat'], ['bar', 'next bar']], 'bar');
+    const settings = el('div', 'set-controls perform-row perform-fx'); settings.id = 'perform-fx-settings';
+    settings.append(el('strong', '', 'FX'), deckL, delayL, beatsL, barsL, quantL);
+    const echo = button('Echo throw', 'Echo throw on the chosen deck'), reverb = button('Reverb throw', 'Reverb throw on the chosen deck');
+    const riser = button('Riser', 'Noise riser ending on a downbeat'), impact = button('Impact', 'Impact on the next beat or bar');
+    const off = button('FX off', 'Turn every effect off within 50 ms'); off.setAttribute('aria-pressed', 'false');
+    echo.id = 'perform-fx-echo'; reverb.id = 'perform-fx-reverb'; riser.id = 'perform-fx-riser'; impact.id = 'perform-fx-impact'; off.id = 'perform-fx-off';
+    const side = (): 'a' | 'b' => deck.value === 'b' ? 'b' : 'a', q = (): 'beat' | 'bar' => quantize.value === 'beat' ? 'beat' : 'bar';
+    echo.addEventListener('click', () => { void this.options.send({kind: 'echo-throw', side: side(), beats: Number(beats.value), delay: Number(delay.value), quantize: q()}); });
+    reverb.addEventListener('click', () => { void this.options.send({kind: 'reverb-throw', side: side(), beats: Number(beats.value), quantize: q()}); });
+    riser.addEventListener('click', () => { void this.options.send({kind: 'riser', side: side(), bars: Number(bars.value)}); });
+    impact.addEventListener('click', () => { void this.options.send({kind: 'impact', side: side(), quantize: q()}); });
+    off.addEventListener('click', () => { void this.options.send({kind: off.getAttribute('aria-pressed') === 'true' ? 'fx-on' : 'fx-off'}); });
+    const buttons = el('div', 'set-controls perform-row perform-fx'); buttons.id = 'perform-fx';
+    buttons.append(echo, reverb, riser, impact, off);
+    const status = el('p', 'dim perform-readout'); status.id = 'perform-fx-status'; status.setAttribute('role', 'status');
+    host.append(settings, buttons, status);
+    return {deck, delay, beats, bars, quantize, echo, reverb, riser, impact, off, status};
+  }
+
+  private renderFx(perf: PerformanceSnapshot | null, sampleRate: number, currentFrame: number): void {
+    const rack = perf?.rack ?? null, fx = this.fx, active = rack?.status === 'active';
+    const deckPlaying = !!perf?.audible.some(d => d.side === (fx.deck.value === 'b' ? 'b' : 'a'));
+    const can = active && !rack!.fxOff && deckPlaying;
+    fx.echo.disabled = !can; fx.reverb.disabled = !can; fx.riser.disabled = !can; fx.impact.disabled = !can;
+    fx.off.disabled = !active;
+    const off = !!rack?.fxOff;
+    fx.off.setAttribute('aria-pressed', String(off)); put(fx.off, off ? 'FX on' : 'FX off');
+    put(fx.status, describeRack(rack, sampleRate, currentFrame));
   }
 
   /** The hash of the song on a deck, if any. */
@@ -232,8 +299,9 @@ export class PerformControls {
       put(row.prepared, prepared && snap ? `Prepared: ${describeMove(prepared, snap.sampleRate)} Fires in ${Math.max(0, (prepared.atFrame - snap.currentFrame) / snap.sampleRate).toFixed(2)} s.`
         : audible?.lastMove && snap ? `Last move: ${describeMove(audible.lastMove, snap.sampleRate)}` : 'Prepared: none.');
     }
+    this.renderFx(perf, snap?.sampleRate ?? 48000, snap?.currentFrame ?? 0);
     const req = perf?.requested;
-    put(this.requested, req ? `Requested: ${req.action.kind} on deck ${req.action.side.toUpperCase()} — ${req.status}. ${req.reason}`
+    put(this.requested, req ? `Requested: ${req.action.kind}${'side' in req.action ? ` on deck ${req.action.side.toUpperCase()}` : ''} — ${req.status}. ${req.reason}`
       : 'Requested: none yet. Jumps land on the chosen grid line at least 100 ms ahead; refusals are shown here. Listening is NOT TESTED.');
   }
 }

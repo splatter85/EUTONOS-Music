@@ -1,5 +1,5 @@
 import type {LoadedBrowserPack} from './browser-pack.js';
-import {ControlContract, type CommandReceipt, type ControlRequest, type ControlSnapshot, type PerformAction} from './control.js';
+import {ControlContract, isRackPerformAction, type CommandReceipt, type ControlRequest, type ControlSnapshot, type PerformAction} from './control.js';
 import {bridgeSeed, hybridPolicyForRoute, type HybridBridgeExit} from './hybrid-handoff.js';
 import {eligibleForPlayback} from './pack.js';
 import type {AudioAsset, MusicState, VersionRef} from './pack-types.js';
@@ -294,7 +294,9 @@ export class DeterministicDj {
    */
   private async perform(commandId: string, action: PerformAction): Promise<void> {
     if (!this.renderer.routeFree) { this.outcome(commandId, 'rejected', 'Performance actions need a set.'); return; }
-    if (action.kind === 'nudge' || action.kind === 'cue-set' || action.kind === 'cue-clear') {
+    // S22 increment 3b: rack effects never move a playhead, so like the grid nudge they need no handover arbitration and
+    // stay available during an audible handover. Slot ownership (a manual action leases its slot) is the rack's.
+    if (action.kind === 'nudge' || action.kind === 'cue-set' || action.kind === 'cue-clear' || isRackPerformAction(action)) {
       const done = this.renderer.perform(action);
       this.outcome(commandId, done.status === 'refused' ? 'blocked' : 'applied', done.reason);
       return;

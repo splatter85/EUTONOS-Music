@@ -23,6 +23,9 @@ import {outputFrameAtSource, sourceFrameAtOutput, type TimePitchMapping} from '.
 import {eligibleForPlayback} from './pack.js';
 import {SONG_ANALYSIS_WINDOW, type MixAnalysis} from './mix-analysis.js';
 import {DeckMixer, type DeckId, type DeckControl, type ChannelControls, type ControlValue} from '../web/deck-mixer.js';
+import {PlayerMaster, RACK_SOURCE_IDS, type RackStatus} from '../web/player-master.js';
+import {beatDelayFrames, type LimiterLoader, type RackOwner, type RackResult, type RackSlot} from '../web/fx-rack.js';
+import {barFrames as rackBarFrames} from '../web/fx-sources.js';
 import {deckPositionAt, type DeckPositionInput, type DeckPosition} from '../web/deck-readout.js';
 import {precheckLabel, PRECHECK_PROTOCOL, type PrecheckReport, type PrecheckRequest, type PrecheckRuntime} from '../web/mix-precheck-data.js';
 import {buildSongDossier, identityOfAsset} from '../web/song-dossier.js';
@@ -34,7 +37,7 @@ import {buildTable, PairSearch, PAIR_SEARCH_VERSION, type CheckOutcome, type Sco
 import {pickChecked, pickModelled, ENGINE_LADDER_VERSION, RUNG_TEXT, type LadderPick, type LadderRung, type LadderWindow} from '../web/engine-ladder.js';
 import {DecisionJournal, ENGINE_RECORD_VERSION, PAIR_SEARCH_MODES, type EngineCandidateRecord, type EngineRecord, type JournalEntry,
   type PairSearchMode} from '../web/engine-journal.js';
-import type {PerformAction} from './control.js';
+import {isRackPerformAction, type DeckPerformAction, type PerformAction, type RackPerformAction} from './control.js';
 import {BEATS_PER_BAR, GRID_SOURCE_LABELS, nudgeStepFrames, resolveTransportGrid, TransportMap, type BeatPosition, type DossierGridHint,
   type QuantizeUnit, type TransportGrid, type TransportGridSource} from '../web/transport-map.js';
 import {gridOffsetLimitFrames} from '../web/hot-cues.js';
@@ -216,16 +219,52 @@ export interface AudibleDeckTransport {
   /** S22 increment 2b: the deck's live nudge offset in milliseconds (memory only, never saved). */
   readonly liveNudgeMs: number;
 }
+/** S22 increment 3b: one effect the rack has scheduled (prepared until `atFrame`, audible until `endFrame`). */
+export interface FxMove {
+  readonly kind: 'echo-throw' | 'reverb-throw' | 'riser' | 'impact'; readonly side: DeckId;
+  readonly slot: RackSlot; readonly owner: RackOwner;
+  /** Audio-clock frames: the effect starts at atFrame, its sends are closed by closeFrame and nothing remains after endFrame. */
+  readonly atFrame: number; readonly closeFrame: number; readonly endFrame: number;
+  /** The tempo (from the deck's grid at atFrame) the effect is synced to, and the grid it came from. */
+  readonly bpm: number; readonly gridSource: TransportGridSource;
+  readonly quantize: 'beat' | 'bar';
+  /** Throw length in beats, echo delay in beats, riser length in bars, seed of a generated one-shot. */
+  readonly beats?: number; readonly delayBeats?: number; readonly bars?: number; readonly seed?: number;
+}
+/** S22 increment 3b: the effect rack and master true-peak limiter. */
+export interface RackSnapshot {
+  /** 'active': the limiter and rack are in the path; 'disabled': dry path (worklet missing or failed); 'loading': not yet inserted. */
+  readonly status: RackStatus;
+  readonly limiter: 'active' | 'disabled' | 'loading';
+  readonly disabledReason: string | null;
+  readonly fxOff: boolean;
+  readonly ceilingDbtp: -1;
+  /** Constant limiter delay shared by both decks, every effect and the stream tap (0 when bypassed). Audible readouts subtract it. */
+  readonly latencyFrames: number;
+  readonly owners: Readonly<Record<RackSlot, RackOwner>>;
+  readonly busyUntil: Readonly<Partial<Record<RackSlot, number>>>;
+  readonly prepared: readonly FxMove[];
+  readonly audible: readonly FxMove[];
+}
 /** Requested, prepared and audible performance state, kept distinct. */
 export interface PerformanceSnapshot {
   readonly requested: PerformRequested | null;
   readonly prepared: readonly PreparedMove[];
   readonly audible: readonly AudibleDeckTransport[];
+  /** S22 increment 3b: the effect rack (null outside set mode). */
+  readonly rack: RackSnapshot | null;
+}
+/** S22 increment 3b: optional set-player wiring (tests inject a limiter loader). */
+export interface PlayerPerformanceOptions {
+  readonly loadLimiter?: LimiterLoader;
+  readonly rackLoadTimeoutMs?: number;
 }
 export interface PerformResult {
   readonly status: PerformRequested['status'];
   readonly reason: string;
   readonly move?: PreparedMove;
+  /** S22 increment 3b: the effect the rack scheduled. */
+  readonly fx?: FxMove;
 }
 
 export interface DeckView {
@@ -283,6 +322,8 @@ export class SmallPlayer {
   private readonly setDecoded = new Map<string, Promise<DecodedRecording>>();
   private readonly output: GainNode;
   private readonly deckMixer: DeckMixer | null;
+  /** S22 increment 3b: set mode's paired decks, preMaster, effect rack and true-peak limiter ahead of `output`. */
+  private readonly master: PlayerMaster | null;
   private streamTap: MediaStreamAudioDestinationNode | null = null;
   private decoded: Promise<DecodedRecording[]> | null = null;
   private decodedPalette: Promise<DecodedRecording[]> | null = null;
@@ -305,7 +346,7 @@ export class SmallPlayer {
   constructor(readonly context: AudioContext, private readonly loaded: LoadedBrowserPack,
     routeId: string | null, private readonly mixRuntime: MixPreparationRuntime = browserMixPreparation,
     readonly analyses: MixAnalysisCache & {observe?(recording: DecodedRecording): void} = new MixAnalysisCache(),
-    private readonly mixPrecheck: PrecheckRuntime | null = null) {
+    private readonly mixPrecheck: PrecheckRuntime | null = null, performanceOptions: PlayerPerformanceOptions = {}) {
     this.routeFree = routeId === null;
     this.authored = routeId === null ? null : checkedRoute(loaded.pack, routeId, loaded.allowFixtures, loaded.allowUnreviewed);
     if (this.routeFree) {
@@ -316,7 +357,10 @@ export class SmallPlayer {
     this.output = context.createGain();
     this.output.gain.value = 0;
     this.output.connect(context.destination);
-    this.deckMixer = this.routeFree ? new DeckMixer(context, this.output) : null;
+    this.master = this.routeFree ? new PlayerMaster(context, this.output, {
+      ...(performanceOptions.loadLimiter ? {loadLimiter: performanceOptions.loadLimiter} : {}),
+      ...(performanceOptions.rackLoadTimeoutMs !== undefined ? {loadTimeoutMs: performanceOptions.rackLoadTimeoutMs} : {})}) : null;
+    this.deckMixer = this.master?.decks ?? null;
     context.addEventListener('statechange', this.stateChanged);
   }
 
@@ -376,7 +420,8 @@ export class SmallPlayer {
         });
         decoding = this.decoded;
       }
-      const [recordings] = await Promise.all([decoding, readiness]);
+      // S22 increment 3b: a set song starts only once the rack (or its dry bypass) is in the path, never mid-song.
+      const [recordings] = await Promise.all([decoding, readiness, this.master?.ready]);
       if (operation !== this.operation) return;
       requireAudio(this.context.state === 'running' && this.wantsRunning, 'Audio could not start. Press Play again.');
       let source: RecordedSource | ProceduralSource;
@@ -762,7 +807,7 @@ export class SmallPlayer {
     this.state = 'closed';
     this.context.removeEventListener('statechange', this.stateChanged);
     this.releaseStreamTap();
-    this.deckMixer?.release();
+    this.master?.release();
     this.output.disconnect();
     this.decodedPalette = null;
     this.decoded = null;
@@ -794,10 +839,12 @@ export class SmallPlayer {
         positionSeconds: 0, durationSeconds: 0, bpm: null, grid: 'requested', speed: 1, pitchSemitones: 0,
         pitchMode: 'original', live: false, controls: controls[side]};
       // S22: after a playhead move the deck plays native PCM at unity from the latest anchor at or before now.
-      const base = [...voice.source.segmentBases].reverse().find(b => b.clock <= snap.currentFrame);
+      // S22 increment 3b: the position heard now left the deck one limiter delay ago.
+      const heard = Math.max(voice.start.at.frame, snap.currentFrame - this.outputLatencyFrames);
+      const base = [...voice.source.segmentBases].reverse().find(b => b.clock <= heard);
       const nativeFrames = voice.source.nativeRecording.buffer.length;
-      const pos = base ? deckPositionAt({frame: snap.currentFrame, start: base.clock, offset: base.native, nativeFrames, mapping: null, entryRate: null,
-        ...(set.motion ? {motion: set.motion} : {})}) : deckPositionAt({frame: snap.currentFrame, start: voice.start.at.frame, offset: set.offset,
+      const pos = base ? deckPositionAt({frame: heard, start: base.clock, offset: base.native, nativeFrames, mapping: null, entryRate: null,
+        ...(set.motion ? {motion: set.motion} : {})}) : deckPositionAt({frame: heard, start: voice.start.at.frame, offset: set.offset,
         nativeFrames, mapping: set.mapping, entryRate: voice.source.nativeRate,
         ...(set.sourceStartFrame !== undefined ? {sourceStartFrame: set.sourceStartFrame} : {}),
         ...(set.nativeJoin ? {nativeJoin: set.nativeJoin} : {}), ...(set.motion ? {motion: set.motion} : {})});
@@ -903,6 +950,118 @@ export class SmallPlayer {
       if (!options.dryRun) this.perfRequested = {action: structuredClone(action), status, reason};
       return move ? {status, reason, move} : {status, reason};
     };
+    // S22 increment 3b: rack effects never move a playhead; a manual action leases its slot ('you').
+    if (isRackPerformAction(action)) return this.performRack(action, 'you', options.dryRun === true, (status, reason, fx) => {
+      if (!options.dryRun) this.perfRequested = {action: structuredClone(action), status, reason};
+      return fx ? {status, reason, fx} : {status, reason};
+    });
+    return this.performDeck(action, options, result);
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // S22 increment 3b: beat-synced effect rack and master true-peak limiter
+  // ---------------------------------------------------------------------------------------
+  private readonly fxMoves: FxMove[] = [];
+
+  /** The rack's limiter delay shared by every path right now (0 outside set mode, while loading or when bypassed). */
+  get outputLatencyFrames(): number { return this.master?.latencyFrames ?? 0; }
+
+  /**
+   * Increment 4 engine surface (stub, not wired to any automation): the same effect requested as the DJ ('dj' owner).
+   * The rack refuses it as `manual-owned` while a manual action leases that slot. It never records a requested action.
+   */
+  engineEffect(action: Exclude<RackPerformAction, {kind: 'fx-off' | 'fx-on'}>): PerformResult {
+    return this.performRack(action, 'dj', false, (status, reason, fx) => fx ? {status, reason, fx} : {status, reason});
+  }
+
+  private retireFx(frame = this.clock.currentFrame): void {
+    for (let i = this.fxMoves.length - 1; i >= 0; i--) if (this.fxMoves[i]!.endFrame <= frame) this.fxMoves.splice(i, 1);
+  }
+
+  private performRack(action: RackPerformAction, owner: RackOwner, dryRun: boolean,
+    result: (status: PerformResult['status'], reason: string, fx?: FxMove) => PerformResult): PerformResult {
+    const master = this.master;
+    if (!this.routeFree || !master) return result('refused', 'rack-disabled: effects need a set.');
+    const rack = master.rack;
+    if (!rack) {
+      const state = master.state();
+      return result('refused', state.status === 'loading' ? 'rack-disabled: the effect rack is still loading.' : `rack-disabled: ${state.disabledReason}`);
+    }
+    this.retireFx();
+    if (action.kind === 'fx-off' || action.kind === 'fx-on') {
+      if (dryRun) return rack.enabled ? result('applied', `${action.kind === 'fx-off' ? 'FX off' : 'FX on'} allowed.`) : result('refused', `rack-disabled: ${rack.disabledReason}`);
+      if (action.kind === 'fx-off') {
+        const off = rack.fxOff();
+        if (off.status !== 'off') return result('refused', `${off.reason}: ${off.detail}`);
+        this.fxMoves.length = 0;
+        return result('applied', `FX off: every send is closed and every effect silent within 50 ms (by frame ${off.silentByFrame}). New effects are refused until FX on.`);
+      }
+      const on = rack.fxOn();
+      if (on.status !== 'on') return result('refused', `${on.reason}: ${on.detail}`);
+      return result('applied', 'FX on: effects can be thrown again. Nothing that FX off stopped resumes.');
+    }
+    const side = action.side, voice = this.deckVoice(side), name = `Deck ${side.toUpperCase()}`;
+    if (!voice) return result('refused', `invalid: ${name} has no song.`);
+    if (!this.wantsRunning || this.state === 'loading' || this.context.state !== 'running') return result('refused', 'invalid: playback is not running.');
+    if (!rack.enabled) return result('refused', `rack-disabled: ${rack.disabledReason}`);
+    if (rack.fxOffActive) return result('refused', 'fx-off: FX are off; press FX on first.');
+    const now = this.clock.currentFrame, rate = this.clock.sampleRate;
+    const sync = voice.source.effectSyncProblem(now);
+    if (sync) return result('refused', `invalid: ${sync}`);
+    const map = this.transport(side);
+    if (!map) return result('refused', `invalid: ${name} has no beat grid to sync the effect to.`);
+    // Beat sync: tempo from the deck's own grid at the fire frame (the local beat length, nudge included).
+    const bpmAt = (frame: number): number => {
+      const beat = Math.floor(map.beatIndexAt(map.sourceAt(frame)));
+      return 60 * rate / (map.nativeAtBeat(beat + 1) - map.nativeAtBeat(beat));
+    };
+    const quantize: 'beat' | 'bar' = action.kind === 'riser' ? 'bar' : action.quantize;
+    let at: number, bpm: number, endFrame = 0;
+    if (action.kind === 'riser') {
+      bpm = bpmAt(now);
+      if (!Number.isFinite(bpm) || bpm <= 0) return result('refused', `invalid: ${name} has no usable tempo.`);
+      endFrame = gridLineAtOrAfter(map, now + map.leadFrames + rackBarFrames(bpm, rate, action.bars), BEATS_PER_BAR);
+      at = endFrame - rackBarFrames(bpm, rate, action.bars);
+    } else {
+      at = map.nextQuantum(now, quantize);
+      bpm = bpmAt(at);
+    }
+    if (!Number.isFinite(bpm) || bpm <= 0) return result('refused', `invalid: ${name} has no usable tempo.`);
+    if ((action.kind === 'riser' ? endFrame : at) >= voice.source.endFrame) return result('refused', `invalid: the song on ${name} ends before the effect would start.`);
+    const seed = at % 0x7fffffff, base = {side, owner, bpm, gridSource: map.grid.source, quantize} as const;
+    if (dryRun) return result('prepared', 'The effect can be requested; the rack decides at scheduling time.');
+    const source = RACK_SOURCE_IDS[side];
+    let answer: RackResult, extra: Partial<FxMove>, text: string;
+    const unit = quantize === 'bar' ? 'next bar' : 'next beat', tempo = `${bpm.toFixed(1)} BPM, ${GRID_SOURCE_LABELS[map.grid.source]}`;
+    switch (action.kind) {
+      case 'echo-throw':
+        answer = rack.echoThrow({source, owner, atFrame: at, beats: action.beats, bpm, delayBeats: action.delay});
+        extra = {beats: action.beats, delayBeats: action.delay};
+        text = `Echo throw on ${name}: ${action.delay} beat delay (${(beatDelayFrames(bpm, action.delay, rate) / rate * 1000).toFixed(0)} ms), send open ${action.beats} beat${action.beats === 1 ? '' : 's'} from the ${unit} (${tempo}); the tail fades within 8 s.`;
+        break;
+      case 'reverb-throw':
+        answer = rack.reverbThrow({source, owner, atFrame: at, beats: action.beats, bpm});
+        extra = {beats: action.beats};
+        text = `Reverb throw on ${name}: send open ${action.beats} beat${action.beats === 1 ? '' : 's'} from the ${unit} (${tempo}).`;
+        break;
+      case 'riser':
+        answer = rack.riser({owner, bpm, bars: action.bars, endFrame, seed});
+        extra = {bars: action.bars, seed};
+        text = `Noise riser of ${action.bars} bars ending on a downbeat of ${name} (${tempo}).`;
+        break;
+      default:
+        answer = rack.impact({owner, atFrame: at, seed});
+        extra = {seed};
+        text = `Impact on the ${unit} of ${name} (${tempo}).`;
+    }
+    if (answer.status === 'refused') return result('refused', `${answer.reason}: ${answer.detail}`);
+    const fx: FxMove = {kind: action.kind, slot: answer.slot, atFrame: answer.atFrame, closeFrame: answer.closeFrame, endFrame: answer.endFrame, ...base, ...extra};
+    this.fxMoves.push(fx);
+    return result('prepared', `${text} Starts in ${((answer.atFrame - now) / rate).toFixed(2)} s; the master stays at or below -1 dBTP.`, fx);
+  }
+
+  private performDeck(action: DeckPerformAction, options: {readonly dryRun?: boolean; readonly ignorePending?: boolean},
+    result: (status: PerformResult['status'], reason: string, move?: PreparedMove) => PerformResult): PerformResult {
     const side = action.side, dryRun = options.dryRun === true;
     if (!this.routeFree || !this.deckMixer) return result('refused', 'Performance actions need a set.');
     const voice = this.deckVoice(side);
@@ -1090,6 +1249,18 @@ export class SmallPlayer {
     return result('prepared', `${what === 'roll' ? 'Roll' : 'Loop'} release prepared on the next ${unit}: the song resumes at ${(exitNative / this.clock.sampleRate).toFixed(2)} s, where it would have been.`, released);
   }
 
+  private rackSnapshot(frame: number): RackSnapshot | null {
+    if (!this.master) return null;
+    this.retireFx(frame);
+    const state = this.master.state();
+    // Effects become audible to the listener one limiter delay after their graph-clock start.
+    const heard = frame - state.latencyFrames;
+    return {status: state.status, limiter: state.status, disabledReason: state.disabledReason, fxOff: state.fxOff, ceilingDbtp: -1,
+      latencyFrames: state.latencyFrames, owners: {...state.owners}, busyUntil: {...state.busyUntil},
+      prepared: this.fxMoves.filter(m => heard < m.atFrame).map(m => ({...m})),
+      audible: this.fxMoves.filter(m => heard >= m.atFrame && heard < m.endFrame).map(m => ({...m}))};
+  }
+
   /** Records a refusal decided by the DJ (for example an audible handover) as the latest requested action. */
   notePerformRefusal(action: PerformAction, reason: string): void { this.perfRequested = {action: structuredClone(action), status: 'refused', reason}; }
 
@@ -1110,25 +1281,29 @@ export class SmallPlayer {
   }
 
   private performanceSnapshot(frame: number): PerformanceSnapshot {
-    if (!this.routeFree) return {requested: this.perfRequested, prepared: [], audible: []};
+    if (!this.routeFree) return {requested: this.perfRequested, prepared: [], audible: [], rack: null};
     this.retirePerformedMoves();
     const audible: AudibleDeckTransport[] = [];
+    // S22 increment 3b: what reaches the output now left the decks one limiter delay ago (0 without the limiter).
+    const heard = frame - this.outputLatencyFrames;
     for (const side of ['a', 'b'] as const) {
       const voice = this.deckVoice(side), map = voice ? this.transport(side) : null;
       if (!voice || !map) continue;
-      const nativeFrame = map.sourceAt(frame), sha = voice.set.asset.file.sha256, offset = this.gridOffsetOf(sha);
+      const at = Math.max(heard, voice.start.at.frame);
+      const nativeFrame = map.sourceAt(at), sha = voice.set.asset.file.sha256, offset = this.gridOffsetOf(sha);
       const last = this.perfLast.get(side), lm = this.perfLoops.get(side);
       const loop: ActiveLoop | null = lm && frame >= lm.atFrame ? {kind: lm.kind === 'roll' ? 'roll' : 'loop', beats: lm.beats,
         startNative: lm.fromNative, shadowNative: nativeFrame, exitFrame: lm.exitFrame!, exitNative: lm.exitNative!, released: lm.released === true,
-        audibleNative: frame < lm.exitFrame! ? loopAudibleNative(frame - lm.atFrame, {startNative: lm.fromNative, periodFrames: lm.periodFrames!}) : nativeFrame} : null;
-      audible.push({side, assetId: voice.set.asset.id, nativeFrame, beat: map.beatAt(frame), gridSource: map.grid.source,
+        audibleNative: at < lm.exitFrame! ? loopAudibleNative(Math.max(0, at - lm.atFrame), {startNative: lm.fromNative, periodFrames: lm.periodFrames!}) : nativeFrame} : null;
+      audible.push({side, assetId: voice.set.asset.id, nativeFrame, beat: map.beatAt(at), gridSource: map.grid.source,
         gridLabel: GRID_SOURCE_LABELS[map.grid.source], gridOffsetFileFrames: offset,
         gridOffsetMs: Math.round(10000 * offset / voice.set.asset.file.sample_rate) / 10,
         notReady: this.performanceReady(side), lastMove: last && last.assetId === voice.set.asset.id ? {...last} : null,
         loop, liveNudgeMs: Math.round(10000 * this.liveNudgeFrames(side) / this.clock.sampleRate) / 10});
     }
     return {requested: this.perfRequested ? structuredClone(this.perfRequested) : null,
-      prepared: [...this.perfMoves.values(), ...[...this.perfLoops.values()].filter(m => frame < m.atFrame)].map(m => ({...m})), audible};
+      prepared: [...this.perfMoves.values(), ...[...this.perfLoops.values()].filter(m => frame < m.atFrame)].map(m => ({...m})), audible,
+      rack: this.rackSnapshot(frame)};
   }
 
 
@@ -1923,6 +2098,9 @@ export class SmallPlayer {
     for (const voice of this.voices) voice.source.release();
     this.voices = [];
     this.perfMoves.clear(); this.perfLast.clear(); this.perfLoops.clear(); this.liveOffsets.clear();
+    // S22 increment 3b: nothing the rack scheduled for the old playback may sound later (FX off stays as it was).
+    try { this.master?.clearEffects(); } catch { /* the rack isolates its own failures */ }
+    this.fxMoves.length = 0;
     this.plan = null;
     this.hybrid = null;
     this.mix = null;
