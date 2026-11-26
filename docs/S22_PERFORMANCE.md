@@ -35,6 +35,97 @@ Data only: no UI, no player change, no audio. It is the store that later increme
 
 **Checks.** `tests/hot-cues.test.ts` (schema, caps, merge, file, relay, store, the older-pending-vs-newer-PC regression, reload restore from the PC file). No browser check in this increment.
 
+## Inc 2b: hot cues, slip loops, beat roll, live nudge
+
+**What.** Increment 2b adds new manual `perform` actions to `src/control.ts`: `cue-set`, `cue-trigger`, `cue-clear`, `loop`, `roll`, `release`, `live-nudge` and `live-nudge-reset`. Each has a strict shape, and automation is rejected. They use increment 1's transport map, readiness checks and DJ arbitration. All of it is built and checked; none of it has been listened to.
+
+The DJ arbitration works in three phases:
+- **A Next is preparing:** the preparation is invalidated and re-selected.
+- **A handover is scheduled but not yet audible:** it is cancelled and the same armed Next is re-planned once.
+- **A handover is audible:** cue triggers, loops, rolls, release and live nudges are refused on both decks.
+
+Cue set and cue clear never move audio, so they bypass arbitration, like the grid nudge.
+
+Studio's performance card adds per deck:
+- cue pads 1-8, with a pad mode select (play, set if empty / set at playhead / clear) and a snap select;
+- Loop ½/1/2/4 and Roll 1/2, 1/4, 1/8 buttons that show their active state, plus Release;
+- Nudge −5 ms / +5 ms / reset;
+- a loop readout giving the audible position, the shadow position and the time to exit.
+
+All of this lives in `web/perform-controls.ts`. Phone commands, the phone allowlist and `scripts/phone-relay.ts` are unchanged.
+
+### Hot cues
+
+- **Cue set** stores the playhead's native frame, snapped to the **nearest** beat or bar line (or not snapped), through the existing hot cue store. It is kept at the file's own rate, with the grid source labelled measured or requested. The player is handed the store with `setHotCueStore()`; there is no second store. With no store, hot cues are refused.
+- **Cue trigger** is a quantized move: the cue point starts on the next beat or bar line (or 100 ms ahead when quantize is off), through the same transactional 10 ms equal-power splice as a jump. It can be cancelled until it fires. A cue less than one bar before the end is refused.
+- A beat-snapped cue triggered on a beat lands in phase within 1 frame. An unsnapped cue plays from its exact point.
+
+### Slip loops and beat rolls
+
+- **The passage.** The loop audio is rendered ahead into one passage (`web/loop-render.ts`). Repetition j starts at `round(j * period)`, so a fractional period never drifts. The period comes from the grid at the loop start. Each repetition is the native recording sample for sample, except for a baked 5 ms equal-power seam at its end, so the wrap is never a hard cut.
+- **Engage.** The loop engages on the quantized line (a roll on its next 1/2, 1/4 or 1/8-beat line). The engage is an **equal-gain** 10 ms crossfade between the playing node and the passage, which start with identical samples, so the level stays at unity.
+- **Exit.** An equal-power 10 ms splice into the native recording at the **shadow** position, `start + exit - engage`: where the song would have been had it never looped. The auto-exit is scheduled together with the engage, on the audio clock.
+- **Release** brings the exit forward to the next line of the shadow grid (a roll: its next subdivision line; a loop: its quantize unit). The new exit is fully scheduled before the old one is withdrawn, and any failed native call rolls back to the original exit.
+- **Cancel.** A loop that has not yet engaged can be cancelled; the old node then plays to its own end again. Cancel on an engaged loop means release.
+- **Junctions.** (passage + exit) → loop mix and (old path + loop mix) → source gain, so each junction has two inputs.
+
+### Live nudge
+
+- Each step bends the playing node's speed for a whole number of render quanta, starting on a 128-frame boundary. The bend is 2^k × 128 frames, at most 2% off speed (an exact float32 rate), so the deck ends up exactly ±5 ms further along. It is never a splice.
+- The total is bounded to ±50 ms, held in memory per deck and song, **never saved**, and cleared when the song leaves the deck.
+- Reset bends back by the whole offset (up to 2.7 s at 48 kHz for 50 ms).
+- A live nudge cannot be withdrawn once scheduled; nudge the other way instead.
+
+### Caps
+
+- A slip loop auto-exits after **8 bars** (32 beats), and after at most 32 s; a beat roll after **1 bar**.
+- Both caps shrink near the end of the song, so that one bar always follows the exit. A loop that cannot fit is refused.
+- Live nudge: 5 ms steps, ±50 ms in total, bend at most 2%.
+
+### Snapshot and planner
+
+- `snapshot().performance` keeps requested, prepared and audible distinct. A loop or roll is prepared until it engages, then appears as `audible[].loop` (audible native frame, shadow, exit, released) until its exit splice ends, and then becomes `lastMove`.
+- `audible[].liveNudgeMs` shows the live offset. The transport map follows the shadow during a loop.
+- A handover is planned no earlier than 2 s after a loop's exit splice, and handover exits wait for every move (splice, loop, bend) to finish.
+
+### Limits
+
+- While a loop, roll or bend is running on a deck, that deck takes no other playhead move. A cue trigger is refused, not converted into a loop exit, so release first.
+- Cue set during a loop marks the shadow position, not the audible one.
+- During a bend the pitch is briefly up to 2% off (about 0.35 semitone).
+- The passage is rendered on the main thread when the loop is requested: at most 32 s of audio.
+- On a measured grid whose bars vary in length, the loop period is the local beat length at the loop start.
+- WSOLA 0.85-1.15, the true-peak ceiling and pair search (off by default) are unchanged.
+
+### Evidence (Windows 11, Node 26, Chromium 151)
+
+- **`tests/perform-2b.test.ts`** (11 tests, Web Audio double):
+  - cue snap modes and store round trip through a reload;
+  - cue trigger splice and phase within 1 frame;
+  - slip loop passage samples, equal-gain engage, two-input junctions, shadow exit equal to the unlooped position, release on the next beat line;
+  - the 8-bar auto-exit, and cancel before engage;
+  - roll subdivision timing, its 1-bar cap and release;
+  - live nudge dyadic bend, ±50 ms bound and reset;
+  - `start()` fault rollback for loop, roll and cue;
+  - refusal on both decks during an audible handover (cue set still allowed);
+  - a loop while a handover is scheduled re-plans the handover after the loop exit;
+  - strict control parsing and automation rejection;
+  - the loop renderer.
+- **`scripts/perform-2b-browser-check.ts`** (Chromium, OfflineAudioContext with suspend/resume; appended to `check:browser`), on a 123 BPM click track:
+  - **Cue trigger:** onsets within 1 frame of the grid; output after the splice equals the native recording from the cue exactly.
+  - **Slip loops:** a 2-beat loop released after about 5 beats, and a 1-beat loop that auto-exits at its cap. Both exits land exactly on the unlooped position. Onsets inside and after the loops are within 1 frame (0.021 ms) of the grid. Repetitions and post-exit output equal the native samples (max diff 3e-12). The equal-gain engage differs from native by at most 7.5e-8. Repeat renders are bit-identical.
+  - **Roll 1/4:** onsets within 0 frames of the quarter-beat grid, released on a quarter-beat line, and the song resumes on its grid exactly.
+  - **Continuity on a 440 Hz sine:** across the engage, seams and exit, the largest sample step was 0.0291, against the sine's own 0.0288 (bound 2x; a hard wrap would be 0.497).
+  - **Live nudge:** a 32768-frame bend at rate 1.0146484375, after which the output equals the native recording 10 ms further on, sample exact.
+  - The increment 1 and increment 2b browser checks each passed 10 of 10 consecutive runs (exit 0). `npm test` passed 873 of 873.
+
+**NOT TESTED:**
+- listening and physical output;
+- a live (non-offline) AudioContext under load;
+- the Studio pads and buttons driven in a browser;
+- phone control (not added);
+- Safari, Firefox, macOS and Linux.
+
 ## Effect rack and limiter (S22 increment 3a)
 
 **Status:** built in isolation on `work/emf-s22-inc3a-fx`. It is **not wired** into `src/player.ts` or `web/studio.ts`. Increment 3b inserts preMaster → limiter → output into the player graph.
