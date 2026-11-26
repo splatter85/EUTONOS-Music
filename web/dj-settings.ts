@@ -24,6 +24,9 @@ export const WAIT_CHOICES = [0, 4, 8] as const;
 /** Transition engine increment 6: learning from ratings (DJ decides = on, with the one-in-four explore cap). */
 export const LEARNING_VALUES = ['off', 'on'] as const;
 export type LearningValue = typeof LEARNING_VALUES[number];
+/** EMF-S24: autonomous performance (sweetening and teasers by the DJ). DJ decides = OFF; only a manual "on" enables it. */
+export const AUTONOMOUS_VALUES = ['off', 'on'] as const;
+export type AutonomousValue = typeof AUTONOMOUS_VALUES[number];
 
 /** Owner-visible style ids, in display order, with the route-free recipe key the planner uses for each. */
 export const STYLE_IDS = ['crossfade', 'echo-reset', 'filter-dissolve', 'tone-dissolve',
@@ -56,21 +59,23 @@ export interface DjSettings {
   readonly waitBars: Pinnable<typeof WAIT_CHOICES[number]>;
   /** Added with engine increment 6; older settings files lack it and parse as DJ decides. */
   readonly learning: Pinnable<LearningValue>;
+  /** Added with EMF-S24; older settings files lack it and parse as DJ decides (off). */
+  readonly autonomousPerformance: Pinnable<AutonomousValue>;
 }
-export const SETTING_KEYS = ['pairSearch', 'explore', 'styles', 'maxStretch', 'waitBars', 'learning'] as const;
+export const SETTING_KEYS = ['pairSearch', 'explore', 'styles', 'maxStretch', 'waitBars', 'learning', 'autonomousPerformance'] as const;
 /** Settings every stamp snapshot carries; later (optional) settings appear in a snapshot only when pinned, so older ids stay stable. */
 const BASE_SNAPSHOT_KEYS = ['pairSearch', 'explore', 'styles', 'maxStretch', 'waitBars'] as const;
 export type SettingKey = typeof SETTING_KEYS[number];
 export const SETTING_LABELS: Readonly<Record<SettingKey, string>> = Object.freeze({
   pairSearch: 'Pair search', explore: 'Explore', styles: 'Allowed styles', maxStretch: 'Max stretch', waitBars: 'Wait for a better exit',
-  learning: 'Learning',
+  learning: 'Learning', autonomousPerformance: 'Autonomous performance',
 });
 
 /** Everything on "DJ decides"; stored values are the first value an owner pins. */
 export function defaultDjSettings(): DjSettings {
   return {version: DJ_SETTINGS_VERSION, pairSearch: {mode: 'dj', value: 'off'}, explore: {mode: 'dj', value: 'low'},
     styles: {mode: 'dj', value: [...STYLE_IDS]}, maxStretch: {mode: 'dj', value: 15}, waitBars: {mode: 'dj', value: 8},
-    learning: {mode: 'dj', value: 'on'}};
+    learning: {mode: 'dj', value: 'on'}, autonomousPerformance: {mode: 'dj', value: 'off'}};
 }
 /** True when every setting is in DJ mode (stored pinned values do not matter then). */
 export function isAllDj(s: DjSettings): boolean { return SETTING_KEYS.every(key => s[key].mode === 'dj'); }
@@ -118,6 +123,7 @@ export function mergeDjSettings(base: DjSettings, patch: unknown): DjSettings {
   part('maxStretch', v => oneOf(STRETCH_CHOICES, v, 'maxStretch'));
   part('waitBars', v => oneOf(WAIT_CHOICES, v, 'waitBars'));
   part<LearningValue>('learning', v => oneOf(LEARNING_VALUES, v, 'learning'));
+  part<AutonomousValue>('autonomousPerformance', v => oneOf(AUTONOMOUS_VALUES, v, 'autonomousPerformance'));
   return out as DjSettings;
 }
 /** A full settings object from untrusted JSON (a missing setting means DJ decides). */
@@ -145,6 +151,8 @@ export interface EffectiveDjSettings {
   readonly restrictsStyles: boolean;
   /** Learning from ratings (engine-learning@1); DJ decides = on. */
   readonly learning: boolean;
+  /** EMF-S24 autonomous performance: true only when pinned manual "on" (DJ decides = off). */
+  readonly autonomousPerformance: boolean;
 }
 export function resolveDjSettings(s: DjSettings, urlPairSearch?: PairSearchValue | null): EffectiveDjSettings {
   const allowedStyles = s.styles.mode === 'manual' ? [...s.styles.value] : [...STYLE_IDS];
@@ -157,6 +165,7 @@ export function resolveDjSettings(s: DjSettings, urlPairSearch?: PairSearchValue
     waitBars: s.waitBars.mode === 'manual' ? s.waitBars.value : SETTING_DEFAULTS.waitBars,
     restrictsStyles: allowedStyles.length < STYLE_IDS.length,
     learning: s.learning.mode === 'manual' ? s.learning.value === 'on' : true,
+    autonomousPerformance: s.autonomousPerformance.mode === 'manual' && s.autonomousPerformance.value === 'on',
   };
 }
 /** The planner-facing slice (what `chooseSetTransition` and the candidate generator take). */
@@ -198,6 +207,8 @@ export interface SettingsSnapshot {
   readonly maxStretch: SnapshotEntry; readonly waitBars: SnapshotEntry;
   /** Present only when pinned (DJ decides leaves it out, so stamps made before learning keep their ids). */
   readonly learning?: SnapshotEntry;
+  /** EMF-S24: present only when pinned (DJ decides = off leaves it out, so earlier stamp ids stay stable). */
+  readonly autonomousPerformance?: SnapshotEntry;
 }
 export interface SettingsStamp {
   /** `ds-` + FNV-1a of the canonical snapshot and URL flag; the same settings always have the same id. */
@@ -222,7 +233,8 @@ function fnv(text: string): string {
 export function settingsSnapshot(s: DjSettings): SettingsSnapshot {
   const entry = (p: Pinnable<unknown>): SnapshotEntry => p.mode === 'dj' ? {mode: 'dj'} : {mode: 'manual', value: p.value as string | number | readonly string[]};
   return {pairSearch: entry(s.pairSearch), explore: entry(s.explore), styles: entry(s.styles), maxStretch: entry(s.maxStretch), waitBars: entry(s.waitBars),
-    ...(s.learning.mode === 'manual' ? {learning: entry(s.learning)} : {})};
+    ...(s.learning.mode === 'manual' ? {learning: entry(s.learning)} : {}),
+    ...(s.autonomousPerformance.mode === 'manual' ? {autonomousPerformance: entry(s.autonomousPerformance)} : {})};
 }
 export const settingsIdOf = (snapshot: SettingsSnapshot, urlPairSearch?: PairSearchValue | null): string =>
   `ds-${fnv(canonical({snapshot, urlPairSearch: urlPairSearch ?? undefined}))}`;
@@ -251,6 +263,8 @@ export function isSettingsStamp(value: unknown): value is SettingsStamp {
   if (Object.keys(snap).some(k => !(SETTING_KEYS as readonly string[]).includes(k)) || !BASE_SNAPSHOT_KEYS.every(key => entryOk(key, snap[key]))) return false;
   // A later setting appears only when pinned; "DJ decides" is expressed by leaving it out.
   if (snap.learning !== undefined && !(isRecord(snap.learning) && snap.learning.mode === 'manual' && entryOk('learning', snap.learning))) return false;
+  if (snap.autonomousPerformance !== undefined && !(isRecord(snap.autonomousPerformance) && snap.autonomousPerformance.mode === 'manual'
+    && entryOk('autonomousPerformance', snap.autonomousPerformance))) return false;
   return value.id === settingsIdOf(snap as unknown as SettingsSnapshot, value.urlPairSearch as PairSearchValue | undefined);
 }
 
@@ -270,6 +284,8 @@ export function describeSnapshot(snapshot: SettingsSnapshot, urlPairSearch?: Pai
   lines.push(`Wait for a better exit: ${wb.mode === 'manual' ? `manual ${wb.value} bars` : dj(wb, '8 bars')}`);
   const ln = snapshot.learning;
   lines.push(`Learning: ${ln ? `manual ${ln.mode === 'manual' ? ln.value : 'on'}` : 'DJ decides (on, at most 1 explore draw in 4)'}`);
+  const ap = snapshot.autonomousPerformance;
+  if (ap) lines.push(`Autonomous performance: manual ${ap.mode === 'manual' ? ap.value : 'off'}`);
   return lines;
 }
 /** Compact one-line form, for status text and report rows. */
@@ -280,6 +296,7 @@ export function summarizeSnapshot(snapshot: SettingsSnapshot, urlPairSearch?: Pa
     part('explore', snapshot.explore, v => String(v)),
     part('styles', snapshot.styles, (v: readonly string[]) => `${v.length}/${STYLE_IDS.length}`),
     part('stretch', snapshot.maxStretch, v => `${v}%`),
-    part('wait', snapshot.waitBars, v => `${v}b`), part('learning', snapshot.learning ?? {mode: 'dj'}, v => String(v))].join(' · ');
+    part('wait', snapshot.waitBars, v => `${v}b`), part('learning', snapshot.learning ?? {mode: 'dj'}, v => String(v)),
+    ...(snapshot.autonomousPerformance ? [part('performer', snapshot.autonomousPerformance, v => String(v))] : [])].join(' · ');
 }
 const snapshotEntryOf = (e: SnapshotEntry): SnapshotEntry => e;

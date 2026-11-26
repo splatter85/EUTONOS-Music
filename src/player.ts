@@ -16,7 +16,7 @@ import {defaultPriorSnapshot, descriptorOfCandidate, descriptorOfChoice, drawCha
   selectionFor, LEARNING_POLICY, type LearnedRanking, type LearningRecord, type PriorSnapshot, type SelectionKind} from '../web/engine-learning.js';
 import {prepareBridgeOutgoing} from '../web/tempo-bridges.js';
 import {browserMixPreparation, chooseSetTransition, MixAnalysisCache, prepareMixTransition,
-  replanPreparedMix, renderSetBlend, gridAlignedAnalysis, transitionSignature, renderPlannedMix, prepareOutgoingLoop, nextBoundary, downbeatAt, setBarGrid,
+  replanPreparedMix, renderSetBlend, gridAlignedAnalysis, transitionSignature, renderPlannedMix, prepareOutgoingLoop, nextBoundary, downbeatAt, setBarGrid, barAtOrAfter,
   layeredRecipeKey, SET_WAIT_LIMIT_BARS, type MixPreparationRuntime, type RouteFreeRecipe, type SetBarGrid, type HandoverStructure,
   type SetTransitionChoice, type SongAnalysisResult} from './mix-transition.js';
 import {outputFrameAtSource, sourceFrameAtOutput, type TimePitchMapping} from './time-pitch.js';
@@ -42,6 +42,11 @@ import {BEATS_PER_BAR, GRID_SOURCE_LABELS, nudgeStepFrames, resolveTransportGrid
   type QuantizeUnit, type TransportGrid, type TransportGridSource} from '../web/transport-map.js';
 import {gridOffsetLimitFrames} from '../web/hot-cues.js';
 import {LOOP_SEAM_SECONDS, loopAudibleNative, loopPassageProblem, renderLoopPassage, type LoopPassageSpec} from '../web/loop-render.js';
+import {renderTeaserPassage, spanRms, teaserPassageProblem} from '../web/teaser-render.js';
+import {engineOpportunities, type EngineOpportunities} from '../web/engine-hooks.js';
+import {harmonicCompatibility, type TonalKey} from './mix-planner.js';
+import {dossierKey} from '../web/engine-model.js';
+import type {IntentExecution, TeaserAction} from '../web/perform-intents.js';
 
 /** S22 increment 2b: a native frame snapped to the nearest beat or bar line ('none' keeps it). */
 function snapNative(map: TransportMap, native: number, snap: 'beat' | 'bar' | 'none'): number {
@@ -159,7 +164,7 @@ export interface PlayerSnapshot {
 /** S22 increment 1: one prepared (scheduled, not yet audible) playhead move. */
 export interface PreparedMove {
   /** S22 increment 2b adds 'cue' (hot cue trigger), 'loop' (slip loop), 'roll' (beat roll) and 'live-nudge'. */
-  readonly side: DeckId; readonly kind: 'jump' | 'cue' | 'loop' | 'roll' | 'live-nudge'; readonly assetId: string;
+  readonly side: DeckId; readonly kind: 'jump' | 'cue' | 'loop' | 'roll' | 'live-nudge' | 'teaser'; readonly assetId: string;
   /** Audio-clock frame where the new playhead starts and the 10 ms splice begins (a live nudge: where the bend starts). */
   readonly atFrame: number; readonly spliceEndFrame: number;
   /** Native output-rate frames: what would have played at `atFrame`, and what plays instead (a loop: its start). */
@@ -174,6 +179,27 @@ export interface PreparedMove {
   readonly offsetFrames?: number;
   /** S22 increment 2b: a loop's or roll's repetition length in output frames (may be fractional). */
   readonly periodFrames?: number;
+  /** EMF-S24: a teaser's incoming song, its first native frame (a downbeat) and the linear gain it plays at (at most 1). */
+  readonly teaser?: {readonly assetId: string; readonly incomingNative: number; readonly gain: number};
+}
+/** EMF-S24: a teaser plays the incoming song at native speed, so its tempo must be within 2% of the playing song. */
+export const TEASER_TEMPO_TOLERANCE = 0.02;
+/** EMF-S24: the baked equal-power crossfade into the incoming song after the engage splice. */
+export const TEASER_FADE_SECONDS = 0.03;
+/** EMF-S24: the minimum key compatibility (mix-planner harmonicCompatibility) when both keys are known. */
+export const TEASER_MIN_KEY_SCORE = 0.85;
+/** EMF-S24: the playing deck as the autonomous performer reads it (graph clock and the song's own seconds). */
+export interface PerformerClock {
+  readonly frame: number; readonly sampleRate: number; readonly side: DeckId; readonly assetId: string;
+  /** The next bar line at least 100 ms ahead (where a bar-quantized effect would start), and its song seconds. */
+  readonly nextBarFrame: number; readonly nextBarSeconds: number;
+  readonly barSeconds: number; readonly songSeconds: number;
+  readonly measured: boolean;
+}
+/** EMF-S24: read-only structure of the playing song and a likely next song (engine-hooks@1), for the performer. */
+export interface PerformerView {
+  readonly fromAssetId: string; readonly toAssetId: string; readonly sampleRate: number;
+  readonly opportunities: EngineOpportunities;
 }
 /** S22 increment 2b: an engaged slip loop or beat roll, as audible now. */
 export interface ActiveLoop {
@@ -990,6 +1016,158 @@ export class SmallPlayer {
       : {status: 'cancelled', reason: `The DJ's ${slot} effect was withdrawn before it started.`};
   }
 
+  // ---------------------------------------------------------------------------------------
+  // EMF-S24: autonomous performer support. Nothing here runs unless the S24 performer (booth setting on) asks.
+  // ---------------------------------------------------------------------------------------
+  private performerWarm: {readonly fromAssetId: string; readonly assetId: string; readonly recording: DecodedRecording;
+    readonly analysis: MixAnalysis; readonly keys: {readonly from: TonalKey | null; readonly to: TonalKey | null}} | null = null;
+
+  /** The only playing set deck, or null while both (or neither) play. */
+  private soloDeck(): {readonly side: DeckId; readonly voice: Voice & {source: RecordedSource; set: NonNullable<Voice['set']>}} | null {
+    const a = this.deckVoice('a'), b = this.deckVoice('b');
+    return a && !b ? {side: 'a', voice: a} : b && !a ? {side: 'b', voice: b} : null;
+  }
+
+  /** EMF-S24: the handover state an engine intent sees (conservative: any plan counts as scheduled). */
+  handoverState(): 'none' | 'preparing' | 'scheduled' | 'audible' {
+    if (this.deckVoice('a') && this.deckVoice('b')) return 'audible';
+    if (this.plan !== null) return 'scheduled';
+    if (this.mixAbort !== null) return 'preparing';
+    return 'none';
+  }
+
+  /** EMF-S24: who holds each deck's playhead (`you`: a manual move prepared or playing; `dj`: a teaser). */
+  moveOwners(): Record<DeckId, 'none' | 'you' | 'dj'> {
+    this.retirePerformedMoves();
+    const of = (side: DeckId): 'none' | 'you' | 'dj' => {
+      const loop = this.perfLoops.get(side);
+      if (this.perfMoves.has(side) || (loop && loop.kind !== 'teaser')) return 'you';
+      return loop ? 'dj' : 'none';
+    };
+    return {a: of('a'), b: of('b')};
+  }
+
+  /** EMF-S24: the playing deck's next bar line for the performer, or null unless exactly one set deck plays. */
+  performerClock(): PerformerClock | null {
+    if (!this.routeFree) return null;
+    const solo = this.soloDeck(), map = solo ? this.transport(solo.side) : null;
+    if (!solo || !map) return null;
+    const now = this.clock.currentFrame, rate = this.clock.sampleRate, next = map.nextQuantum(now, 'bar');
+    return {frame: now, sampleRate: rate, side: solo.side, assetId: solo.voice.set.asset.id, nextBarFrame: next,
+      nextBarSeconds: map.sourceAt(next) / rate, barSeconds: map.barFrames / rate, songSeconds: map.nativeFrames / rate, measured: map.grid.measured};
+  }
+
+  /**
+   * EMF-S24: decode and analyze a likely next song (as `warmSetSong` does: only that song is retained) and return the
+   * engine's read-only structure for the playing song and it. The decoded song is kept for a later teaser. Null when one
+   * deck is not playing alone, the playing song changed meanwhile, or either analysis failed.
+   */
+  async performerOpportunities(toId: string): Promise<PerformerView | null> {
+    if (!this.routeFree) return null;
+    const solo = this.soloDeck();
+    if (!solo || solo.voice.set.asset.id === toId) return null;
+    const fromAsset = solo.voice.set.asset, fromRecording = solo.voice.source.nativeRecording;
+    const [fromResult, toResult] = await Promise.all([this.analyses.analyzeSong(fromRecording, this.mixRuntime), this.warmSetSong(toId)]);
+    if (!fromResult.ok || !toResult.ok) return null;
+    const recording = await this.decodeSetSong(toId), rate = this.clock.sampleRate;
+    const now = this.soloDeck();
+    if (!now || now.voice.set.asset.id !== fromAsset.id || recording.buffer.sampleRate !== rate || recording.processed
+      || fromRecording.buffer.sampleRate !== rate) return null;
+    const side = (asset: AudioAsset, analysis: MixAnalysis, frames: number) => ({grid: setBarGrid(asset, analysis, rate), frames,
+      dossier: buildSongDossier(analysis, {identity: identityOfAsset(asset), channels: asset.file.channels === 1 ? 1 : 2, analysisMs: 0, at: '1970-01-01T00:00:00.000Z'})});
+    const from = side(fromAsset, fromResult.analysis, fromRecording.buffer.length), to = side(recording.asset, toResult.analysis, recording.buffer.length);
+    let earliest = 0;
+    try { earliest = now.voice.source.playheadNative(this.clock.currentFrame); } catch { earliest = 0; }
+    const opportunities = engineOpportunities({from, to, sampleRate: rate, earliestFrame: Math.max(0, earliest)});
+    this.performerWarm = {fromAssetId: fromAsset.id, assetId: toId, recording, analysis: toResult.analysis,
+      keys: {from: dossierKey(from.dossier), to: dossierKey(to.dossier)}};
+    return {fromAssetId: fromAsset.id, toAssetId: toId, sampleRate: rate, opportunities};
+  }
+
+  /**
+   * EMF-S24: a teaser cue (DJ-owned, executed only through the S22 intent gate). On the playing deck's next bar line the
+   * song splices into a pre-rendered passage of the incoming song's section (level-matched, never louder than the playing
+   * song there, at most `gainDb`), for `beats` beats, then splices back to the shadow position: exactly where the song would
+   * have been. It uses the slip-loop path (`RecordedSource.scheduleLoop`), so the engage is an equal-gain splice over
+   * identical samples, the incoming song enters through a baked equal-power crossfade and the exit is an equal-power
+   * splice. Refused while the other deck plays, any handover is prepared or scheduled, a manual move owns the deck, either
+   * grid is not measured, the tempi differ by more than 2% or the keys clash. A refusal changes nothing.
+   */
+  engineTeaser(action: TeaserAction): IntentExecution {
+    const refuse = (reason: string): IntentExecution => ({status: 'refused', reason});
+    if (!this.routeFree || !this.deckMixer) return refuse('rack: teasers need a set.');
+    this.settleCompletedTransition();
+    this.retirePerformedMoves();
+    const side = action.side, voice = this.deckVoice(side);
+    if (!voice) return refuse(`rack: deck ${side.toUpperCase()} has no song.`);
+    if (this.deckVoice(side === 'a' ? 'b' : 'a')) return refuse('busy: both decks are playing; a teaser never overlaps a handover.');
+    if (this.plan !== null || this.mixAbort !== null) return refuse('busy: a handover is being prepared or is scheduled.');
+    const own = this.perfMoves.get(side) ?? this.perfLoops.get(side);
+    if (own) return refuse(own.kind === 'teaser' ? 'busy: a teaser is already prepared on this deck.' : 'manual-owned: a manual playhead move is prepared or playing on this deck.');
+    const why = this.performanceReady(side);
+    if (why) return refuse(`rack: ${why}`);
+    const warm = this.performerWarm, asset = voice.set.asset;
+    if (!warm || warm.assetId !== action.assetId || warm.fromAssetId !== asset.id) return refuse('rack: the incoming song is not decoded for this pair yet.');
+    const map = this.transport(side);
+    if (!map) return refuse('rack: the deck has no playhead.');
+    if (!map.grid.measured) return refuse('no-measured-grid: the playing song has no measured grid.');
+    const rate = this.clock.sampleRate, incoming = warm.recording.buffer;
+    if (incoming.sampleRate !== rate || warm.recording.processed) return refuse('rack: the incoming song does not match the output rate.');
+    const bGrid = setBarGrid(warm.recording.asset, warm.analysis, rate), aBpm = map.grid.bars.bpm;
+    if (bGrid.source !== 'measured') return refuse('no-measured-grid: the incoming song has no measured grid.');
+    if (Math.abs(bGrid.bpm / aBpm - 1) > TEASER_TEMPO_TOLERANCE) {
+      return refuse(`rack: the incoming tempo (${bGrid.bpm.toFixed(1)} BPM) is more than 2% from ${aBpm.toFixed(1)} BPM; a teaser plays at native speed.`);
+    }
+    if (warm.keys.from && warm.keys.to && harmonicCompatibility(warm.keys.from, warm.keys.to).score < TEASER_MIN_KEY_SCORE) {
+      return refuse('rack: the keys clash; a teaser needs the same, relative or an adjacent key.');
+    }
+    const now = this.clock.currentFrame, at = map.nextQuantum(now, 'bar'), startNative = map.sourceAt(at);
+    const startBeat = map.beatIndexAt(startNative);
+    const length = Math.round(map.nativeAtBeat(startBeat + action.beats) - map.nativeAtBeat(startBeat));
+    const splice = map.spliceFrames, fade = Math.round(TEASER_FADE_SECONDS * rate);
+    if (length < 2 * splice + fade) return refuse('rack: the teaser is too short for its splices.');
+    const exitAt = at + length, shadow = startNative + length;
+    if (shadow > map.nativeFrames - Math.ceil(map.barFrames)) return refuse('rack: not enough song left (at least one bar must follow a teaser).');
+    if (exitAt + splice >= voice.source.endFrame) return refuse('rack: the song ends before the teaser could finish.');
+    const incomingStart = downbeatAt(bGrid, barAtOrAfter(bGrid, Math.round(action.startSeconds * rate)));
+    const native = voice.source.nativeRecording.buffer;
+    const channelsOf = (buffer: AudioBuffer) => Array.from({length: buffer.numberOfChannels}, (_, i) => buffer.getChannelData(i));
+    const aChannels = channelsOf(native), bChannels = channelsOf(incoming);
+    const aRms = spanRms(aChannels, startNative, length), bRms = spanRms(bChannels, incomingStart, length);
+    if (!(bRms > 1e-5) || !(aRms > 1e-5)) return refuse('rack: one of the songs is silent there; a teaser needs both playing.');
+    const gain = Math.min(10 ** (action.gainDb / 20), aRms / bRms, 1);
+    const spec = {startNative, incomingStart, frames: length + splice + 1, spliceFrames: splice, fadeFrames: fade, gain};
+    const problem = teaserPassageProblem(spec, native.length, incoming.length);
+    if (problem) return refuse(`rack: ${problem}`);
+    try {
+      const rendered = renderTeaserPassage(aChannels, bChannels, spec);
+      const passage = this.context.createBuffer(native.numberOfChannels, spec.frames, rate);
+      rendered.forEach((data, i) => passage.copyToChannel(data as Float32Array<ArrayBuffer>, i));
+      voice.source.scheduleLoop(this.clock.stamp(at), {passage, startNative, exitAt, spliceFrames: splice});
+    } catch (error) {
+      return refuse(`rack: ${error instanceof Error ? error.message : String(error)} The song keeps playing unchanged.`);
+    }
+    const move: PreparedMove = {side, kind: 'teaser', assetId: asset.id, atFrame: at, spliceEndFrame: at + splice, fromNative: startNative,
+      toNative: startNative, beats: action.beats, quantize: 'bar', gridSource: map.grid.source, exitFrame: exitAt, exitNative: shadow,
+      capBeats: action.beats, released: false, periodFrames: length, teaser: {assetId: warm.assetId, incomingNative: incomingStart, gain}};
+    this.perfLoops.set(side, move);
+    this.cancelPairSearch('the playhead moved');
+    return {status: 'prepared', reason: `Teaser of ${action.beats} beats from the next song prepared on the next bar (${(20 * Math.log10(gain)).toFixed(1)} dB); `
+      + `the song resumes at ${(shadow / rate).toFixed(2)} s, where it would have been.`,
+      teaser: {side, atFrame: at, exitFrame: exitAt, endFrame: exitAt + splice, startNative, shadowNative: shadow}};
+  }
+
+  /** EMF-S24: withdraw a prepared teaser before it engages (at least one render quantum ahead). Nothing audible changes. */
+  cancelEngineTeaser(side: DeckId): IntentExecution {
+    const move = this.perfLoops.get(side);
+    if (!move || move.kind !== 'teaser') return {status: 'refused', reason: 'rack: no prepared teaser on this deck.'};
+    if (this.clock.currentFrame + 128 >= move.atFrame) return {status: 'refused', reason: 'too-late: the teaser is about to play or playing.'};
+    const voice = this.deckVoice(side);
+    if (!voice || voice.set.asset.id !== move.assetId || !voice.source.cancelLoop()) return {status: 'refused', reason: 'too-late: the teaser could not be withdrawn.'};
+    this.perfLoops.delete(side);
+    return {status: 'cancelled', reason: 'The teaser was withdrawn before it was heard; the song keeps playing from where it was.'};
+  }
+
   private retireFx(frame = this.clock.currentFrame): void {
     for (let i = this.fxMoves.length - 1; i >= 0; i--) if (this.fxMoves[i]!.endFrame <= frame) this.fxMoves.splice(i, 1);
   }
@@ -1308,7 +1486,7 @@ export class SmallPlayer {
       const at = Math.max(heard, voice.start.at.frame);
       const nativeFrame = map.sourceAt(at), sha = voice.set.asset.file.sha256, offset = this.gridOffsetOf(sha);
       const last = this.perfLast.get(side), lm = this.perfLoops.get(side);
-      const loop: ActiveLoop | null = lm && frame >= lm.atFrame ? {kind: lm.kind === 'roll' ? 'roll' : 'loop', beats: lm.beats,
+      const loop: ActiveLoop | null = lm && lm.kind !== 'teaser' && frame >= lm.atFrame ? {kind: lm.kind === 'roll' ? 'roll' : 'loop', beats: lm.beats,
         startNative: lm.fromNative, shadowNative: nativeFrame, exitFrame: lm.exitFrame!, exitNative: lm.exitNative!, released: lm.released === true,
         audibleNative: at < lm.exitFrame! ? loopAudibleNative(Math.max(0, at - lm.atFrame), {startNative: lm.fromNative, periodFrames: lm.periodFrames!}) : nativeFrame} : null;
       audible.push({side, assetId: voice.set.asset.id, nativeFrame, beat: map.beatAt(at), gridSource: map.grid.source,

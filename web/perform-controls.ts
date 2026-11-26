@@ -66,6 +66,7 @@ export function describeMove(move: PreparedMove, sampleRate: number): string {
     return `${move.kind === 'roll' ? `Roll 1/${Math.round(1 / move.beats)} beat` : `Loop ${beatsText(move.beats)} beat${move.beats === 1 ? '' : 's'}`} from ${s(move.fromNative)}; ` +
       `${move.released ? 'released, exits' : 'auto-exits'} at ${s(move.exitNative ?? move.fromNative)} of the song.`;
   }
+  if (move.kind === 'teaser') return `Teaser ${move.beats} beats of the next song (the DJ's), resumes at ${s(move.exitNative ?? move.fromNative)} of the song.`;
   if (move.kind === 'live-nudge') return `Live nudge ${(move.offsetFrames ?? 0) > 0 ? '+' : ''}${(1000 * (move.offsetFrames ?? 0) / sampleRate).toFixed(1)} ms (speed bend, not saved).`;
   return `Jump ${move.beats > 0 ? '+' : ''}${move.beats} beat${Math.abs(move.beats) === 1 ? '' : 's'} (${move.quantize === 'off' ? 'unquantized' : 'on the ' + move.quantize}): ` +
     `${s(move.fromNative)} → ${s(move.toNative)} of the song.`;

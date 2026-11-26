@@ -27,6 +27,7 @@ import {PriorsStore} from './transition-priors-store.js';
 import {DjSettingsStore} from './dj-settings-store.js';
 import {SettingsCard} from './dj-settings-ui.js';
 import {describeSnapshot, resolveDjSettings, summarizeSnapshot} from './dj-settings.js';
+import {AutonomousPerformer, performerPlan, performerStatus, type PerformerPlan} from './autonomous-performer.js';
 import {PhoneAutoStart, PhoneStream, relayFromLocation, takeRelayToken} from './phone-stream.js';
 import {SetDeckControls} from './deck-controls.js';
 import {PerformControls} from './perform-controls.js';
@@ -270,7 +271,8 @@ $('dj-next').addEventListener('click', () => {
   void send({type: 'nextSong'});
 });
 $('dj-cancel').addEventListener('click', () => { void send({type: 'cancelNext'}); });
-$('dj-hold').addEventListener('click', () => { void send({type: 'hold', enabled: !dj?.snapshot().control.requested.hold}); });
+// EMF-S24: Hold withdraws the autonomous performer's not-yet-audible intents at once (not at the next tick).
+$('dj-hold').addEventListener('click', () => { void send({type: 'hold', enabled: !dj?.snapshot().control.requested.hold}).then(() => { if (isSet) runPerformer(); }); });
 $('queue-a').addEventListener('click', () => { if (deckAssets) void send({type: 'queueTrack', trackId: deckAssets.a.id}); });
 $('queue-b').addEventListener('click', () => { if (deckAssets) void send({type: 'queueTrack', trackId: deckAssets.b.id}); });
 for (const pad of Array.from(document.querySelectorAll<HTMLButtonElement>('#state-pads button'))) {
@@ -525,6 +527,34 @@ function runAuto(): void {
     });
   } else if (decision.kind === 'finish') autoNote = decision.reason;
 }
+/**
+ * EMF-S24 autonomous performer step (snapshot tick and Hold). Until the booth setting is first turned on nothing is created
+ * and nothing is called, so the DJ's output is exactly what it was. Once created, every tick hands the performer a fresh
+ * snapshot; with the setting off, Auto off, Hold or FX off it only withdraws intents not yet audible.
+ */
+let performer: AutonomousPerformer | null = null;
+let autonomousOn = false;
+let performerPlanNow: PerformerPlan | null = null, performerPlanKey: string | null = null, performerPlanBusy = false;
+function runPerformer(): void {
+  if (!isSet) return;
+  const controller = dj, player = djPlayer;
+  if (!controller || !player || (!autonomousOn && !performer)) { setText('set-autonomous-status', performerStatus(performer, autonomousOn, autoOn)); return; }
+  performer ??= new AutonomousPerformer({seed: 1});
+  const ctx = controller.intentContext(), clock = player.performerClock();
+  const toId = controller.snapshot().control.queue[0]?.trackId ?? null;
+  const key = clock && toId ? `${clock.assetId}>${toId}` : null;
+  if (autonomousOn && autoOn && key && key !== performerPlanKey && !performerPlanBusy) {
+    performerPlanBusy = true;
+    void player.performerOpportunities(toId!).then(view => { performerPlanNow = view ? performerPlan(view) : null; }, () => { performerPlanNow = null; })
+      .finally(() => { performerPlanKey = key; performerPlanBusy = false; });
+  }
+  const manual = Object.values(ctx.owners).includes('you') || ctx.moves?.a === 'you' || ctx.moves?.b === 'you';
+  performer.tick({frame: ctx.frame, enabled: autonomousOn, auto: autoOn, hold: ctx.hold, fxOff: ctx.fxOff, manual, handover: ctx.handover ?? 'none',
+    deck: clock ? {side: clock.side, assetId: clock.assetId, nextBarFrame: clock.nextBarFrame, nextBarSeconds: clock.nextBarSeconds,
+      barSeconds: clock.barSeconds, songSeconds: clock.songSeconds, measured: clock.measured} : null,
+    plan: performerPlanNow && clock && performerPlanNow.fromAssetId === clock.assetId && performerPlanKey === key ? performerPlanNow : null}, controller);
+  setText('set-autonomous-status', performerStatus(performer, autonomousOn, autoOn));
+}
 function ratingOfAsset(id: string): string {
   const index = ratedCatalog?.set?.asset_ids.indexOf(id) ?? -1;
   const takeId = index >= 0 ? ratedCatalog?.set?.take_ids[index] : undefined;
@@ -710,6 +740,7 @@ function applySettings(): void {
   if (!isSet || !store) return;
   const settings = store.get(), effective = resolveDjSettings(settings, urlPairSearch);
   pairSearchMode = effective.pairSearch;
+  autonomousOn = effective.autonomousPerformance;
   settingsCard?.render(settings);
   settingsCard?.say(settingsStatusText());
   if (pairSearchSelect && pairSearchSelect.value !== effective.pairSearch) pairSearchSelect.value = effective.pairSearch;
@@ -1328,7 +1359,7 @@ window.addEventListener('pagehide', () => {
 });
 function tick(): void {
   renderTop();
-  if (isSet) runAuto();
+  if (isSet) { runAuto(); runPerformer(); }
   if (currentTab === 'dj') renderDj();
   if (currentTab === 'produce') renderSampler();
   const idle = (s: string | undefined) => !s || ['idle', 'ended', 'closed'].includes(s);
