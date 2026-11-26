@@ -292,8 +292,10 @@ export class DeckMixer {
   readonly a: DeckChannel;
   readonly b: DeckChannel;
   private manualCrossfader: number | null = null;
-  constructor(context: BaseAudioContext, output: AudioNode) {
-    this.a = new DeckChannel(context, output); this.b = new DeckChannel(context, output);
+  /** S22 increment 3b: `outputB` lets the player give each deck its own output so the two decks are paired in a
+   * binary summing tree (each deck output sums only its lifetime and its echo return). Default: one shared output. */
+  constructor(context: BaseAudioContext, output: AudioNode, outputB: AudioNode = output) {
+    this.a = new DeckChannel(context, output); this.b = new DeckChannel(context, outputB);
   }
   /** The two physical faders form one user control and must roll back together. */
   private changeCrossfader(value: number | null): void {

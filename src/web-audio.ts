@@ -679,6 +679,27 @@ export class RecordedSource implements PlayableSource {
   }
 
   /**
+   * S22 increment 3b: why the deck's native grid cannot time a beat-synced effect now, or null when it can. Unlike a
+   * playhead move, an effect does not touch the source, so a scheduled or audible handover exit, a loop or a splice is
+   * fine; only audio that is not the native recording at unity speed (a processed entry, an entry or exit speed ramp)
+   * would put the grid in the wrong place.
+   */
+  effectSyncProblem(now: number): string | null {
+    if (this.phase !== 'scheduled' && this.phase !== 'stopping') return 'The deck is not playing.';
+    if (!this.start || now < this.start.at.frame) return 'The song has not started yet.';
+    if (now >= this.finishFrame) return 'The song has ended.';
+    if (this.continuationNode || this.finishingEntryNode || (this.continuationAt !== null && now < this.continuationAt)) {
+      return 'The deck still plays its processed entry; effects sync once it reaches the native recording.';
+    }
+    if (this.entryRate && !this.bases.length && now < this.start.at.frame + this.entryRate.frames + 256) return 'The entry speed ramp has not finished.';
+    if (!this.node || this.node.buffer !== this.nativeRecording.buffer || (this.recording.processed && !this.recording.continuation)) {
+      return 'This deck plays processed audio with no native join.';
+    }
+    if (this.exitRate && this.transitionFrame !== null && now >= this.transitionFrame) return 'The deck is in its exit speed ramp.';
+    return null;
+  }
+
+  /**
    * Moves the playhead at `at` to `nativeFrame` of the native recording: a new buffer source on the same native
    * buffer starts there while the playing node stops after `spliceFrames`, through complementary equal-power gains.
    * Transactional: if any native call fails, everything is rolled back and the old node keeps playing unchanged.

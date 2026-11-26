@@ -220,11 +220,15 @@ export function createThreeBandSplit(context: BaseAudioContext, output: AudioNod
     high: [filter('highpass', EQ_SPLIT.lowMidHz), filter('highpass', EQ_SPLIT.lowMidHz), filter('highpass', EQ_SPLIT.midHighHz), filter('highpass', EQ_SPLIT.midHighHz)],
   };
   const gains = {} as Record<'low' | 'mid' | 'high', GainNode>;
+  // S22 increment 3b: a binary summing tree, (low + mid) + high, so no node input receives more than two
+  // connections. Chromium sums three or more inputs in an unspecified order, which is not bit-reproducible.
+  const lowMid = own(context.createGain());
+  lowMid.connect(output);
   for (const band of EQ_BANDS) {
     const chain = chains[band], gain = own(context.createGain());
     input.connect(chain[0]!);
     for (let i = 1; i < chain.length; i++) chain[i - 1]!.connect(chain[i]!);
-    chain.at(-1)!.connect(gain); gain.connect(output);
+    chain.at(-1)!.connect(gain); gain.connect(band === 'high' ? output : lowMid);
     gains[band] = gain;
   }
   return {input, gains, nodes};

@@ -128,7 +128,7 @@ All of this lives in `web/perform-controls.ts`. Phone commands, the phone allowl
 
 ## Effect rack and limiter (S22 increment 3a)
 
-**Status:** built in isolation on `work/emf-s22-inc3a-fx`. It is **not wired** into `src/player.ts` or `web/studio.ts`. Increment 3b inserts preMaster → limiter → output into the player graph.
+**Status:** built in isolation on `work/emf-s22-inc3a-fx`. Increment 3b (below) wires it into the set player and Studio.
 
 **Source:** `web/true-peak-limiter.ts` (the DSP core, which imports nothing), `web/true-peak-worklet.ts` (the AudioWorkletProcessor), `web/fx-sources.ts` (seeded generators), `web/fx-rack.ts` (`FxRack`). Two small export-only edits support them. `Lane` and a read-only `postLifetimeTap()` are now exported from `web/deck-mixer.ts`. `TRUE_PEAK_PHASES` is now exported from `src/audio-analysis.ts`. Neither change alters behaviour.
 
@@ -206,4 +206,110 @@ The same seed and parameters reproduce identical bytes in the same JavaScript en
 
 - Listening, physical output, real-time (non-offline) CPU headroom of the worklet.
 - Safari, Firefox, macOS and Linux worklet behaviour.
-- Player and Studio integration (increment 3b).
+- Player and Studio integration: see increment 3b below.
+
+## Inc 3b: rack and limiter in the player and Studio
+
+**Source:** `web/player-master.ts` (new, `PlayerMaster`), `src/player.ts`, `src/control.ts`, `src/dj.ts`, `src/web-audio.ts` (`effectSyncProblem`), `src/mix-automation.ts` (binary band split), `web/deck-mixer.ts` (per-deck outputs), `web/perform-controls.ts`, `web/studio.html`, `web/studio.css`. Tests: `tests/rack-3b.test.ts`, `scripts/rack-browser-check.ts` (appended to `check:browser`).
+
+**Scope:** set mode only (the route-free player that Studio and the DJ use). Authored A/B pair players are unchanged and have no limiter or rack.
+
+### Graph
+
+```
+deck A lifetime + deck A echo return -> deckOut.a ┐
+deck B lifetime + deck B echo return -> deckOut.b ┴-> preMaster ┐
+rack wet (echo + reverb) + (riser + impact) -> trim -3 dB ------┴-> rack.input -> limiter -> rack.output
+rack.output -> output (volume / mute) -> destination and the S17 stream tap
+```
+
+- **Binary summing everywhere.** No node input in the set-player graph receives more than two connections. Each deck has its own output (its lifetime gain plus its own echo return), the two deck outputs join at preMaster, and preMaster plus the rack trim join at the rack input. The S21 three-band split now sums (low + mid) first and then adds high. The Node test walks every node the player creates, with both decks audible and every effect fired, and asserts fan-in ≤ 2.
+- **Per-deck sends** tap each deck after its lifetime gain (post-fader), so a throw follows the deck's fader and crossfader.
+- **Loading:** `PlayerMaster` starts the dry path (preMaster → output) at once and inserts the rack when the worklet has loaded. The player waits for `ready` before it starts a song, so the switch never happens while music plays. A worklet that has not loaded after 5 s is abandoned and the dry path stays.
+- **Failure:** if the worklet fails to load, the rack is disabled, preMaster reaches the output through the rack's bypass with no limiter and no added delay, and every effect is refused as `rack-disabled`. If the processor fails later, the rack bypasses itself at runtime with the same result.
+
+### Limiter latency and how it is handled
+
+The limiter adds a constant `max(12, round(1.5 ms × rate))` frames, which is 72 frames (1.5 ms) at 48 kHz.
+- **Shared delay:** every audible path passes through the single limiter: both decks, every effect and the stream tap, which sits downstream of `rack.output`. Everything is delayed by the same amount, so nothing is offset against anything else. The phone stream is not offset from the PC output.
+- **Scheduling:** quantized actions are scheduled on the graph clock, as before.
+- **Readouts:** they subtract the delay so they show what reaches the output now:
+  - the performance audible position (native frame, beat and loop shadow);
+  - the `deckSnapshot` position;
+  - the classification of an effect as prepared or audible.
+- **Unchanged clocks:** deck-move prepared/audible switching and the DJ's transition frames stay on the graph clock. They differ from the heard moment by 1.5 ms.
+- **Reporting:** `player.outputLatencyFrames` and `performance.rack.latencyFrames` report the delay. Both are 0 while the rack is loading or bypassed.
+
+### Perform actions (manual only)
+
+These are additive to `{type: 'perform', action}`. Parsing is strict on keys, and automation is rejected (`manual-only`).
+
+| Action | Fields | Timing |
+| --- | --- | --- |
+| `echo-throw` | `side`; `beats` 1, 2, 4 or 8; `delay` 0.25, 0.5, 0.75 or 1 beat; `quantize` `beat` or `bar` | send opens on the deck's next beat or bar line |
+| `reverb-throw` | `side`, `beats`, `quantize` | same |
+| `riser` | `side`; `bars` 2, 4 or 8 | ends on a downbeat of that deck's grid |
+| `impact` | `side`, `quantize` | next beat or bar line |
+| `fx-off` / `fx-on` | none (no `side`) | immediate; silent within 50 ms |
+
+- **Grid:** tempo comes from the deck's own transport map: the local beat length at the fire frame, with the grid nudge included. Every action is at least 100 ms ahead on the audio clock.
+- **Seeds:** generator seeds come from the start frame, so the same request at the same frame reproduces the same sound.
+- **Refused as `invalid`** when the deck is:
+  - not playing or not yet started;
+  - in a tempo ramp;
+  - playing a processed continuation;
+  - in a rate exit.
+- **Rack refusals** (`busy`, `rate-cap`, `over-cap`, `too-soon`, `manual-owned`, `fx-off`, `rack-disabled`, `native-failure`) are returned as `reason: detail` and nothing changes.
+- **Handover:** effects never move a playhead. Like the grid nudge, they skip handover arbitration and stay available during an audible handover, which they do not disturb.
+- **Ownership:** this uses the S20 lane semantics through the rack. A manual action leases its slot (`you`) until the effect ends. DJ requests on a leased slot are refused as `manual-owned`. `SmallPlayer.engineEffect()` is the DJ-owner entry point for increment 4. It is a stub and is not wired to any automation.
+- **Stop:** Stop or a new song clears scheduled effects without leaving FX off.
+
+### Snapshot
+
+`snapshot().performance.rack` contains:
+- `status` and `limiter` (`loading`, `active` or `disabled`), `disabledReason`, `fxOff`, `ceilingDbtp` (-1) and `latencyFrames`;
+- slot `owners` and `busyUntil`;
+- `prepared` (not yet heard) and `audible` (heard now) effect lists. The requested action stays in `performance.requested`.
+
+### Studio
+
+The Performance panel has an FX row built in `web/perform-controls.ts`:
+- **Settings:** deck to sync to, echo delay, throw length, riser length and FX quantize.
+- **Buttons:** Echo throw, Reverb throw, Riser, Impact and an FX off / FX on toggle (`aria-pressed`).
+- **Status line:** limiter state, FX off, prepared and audible effects with countdowns, and slots held by you.
+- **Refusals:** reasons appear in the existing requested line.
+
+There are no phone commands. The phone allowlist and `scripts/phone-relay.ts` are unchanged.
+
+### Limits
+
+- **Browser check scope:** the check renders the `PlayerMaster` graph, the same class the player builds, with buffer-source decks through the real `DeckMixer` lifetimes. It does not render the full `SmallPlayer`/DJ flow, which an offline context cannot drive.
+- **Ceiling measurement:** the ceiling is measured with the 3a tolerance of +0.05 dB. The hot two-deck render read -0.9995 dBTP on the independent `analyzeAudio` meter, against the limiter's own -1 dBTP detector.
+- **Possible float drift:** the band split's new summing order may change S21 choreography output by float rounding (ULPs) compared with the previous, unspecified order.
+- **Clock offset:** transition frames and deck-move audible switching are on the graph clock and are 1.5 ms ahead of what is heard.
+
+### Evidence (Windows 11, Node 26, Chromium 151)
+
+- **`tests/rack-3b.test.ts`** (11 tests, Web Audio call recorder):
+  - strict parsing, automation rejected and the phone files free of rack kinds;
+  - whole-graph fan-in ≤ 2 with two decks and every effect;
+  - echo throw quantized ≥ 100 ms ahead with the beat-fraction delay;
+  - the lease refusing the DJ until the effect ends;
+  - busy, rate-cap and invalid refusals;
+  - FX off within 50 ms, then FX on;
+  - snapshot fields and limiter-delay compensation;
+  - worklet load failure and runtime limiter failure leaving the dry path intact;
+  - effects during an audible handover.
+- **`scripts/rack-browser-check.ts`** (real worklet, OfflineAudioContext):
+  - **Ceiling:** two decks driven to +1.6 dBFS with echo, reverb, riser and impact firing measured -0.9995 dBTP. Quiet decks with every effect measured -6.71 dBTP.
+  - **Determinism:** three renders in separate contexts were bit-identical.
+  - **No effects:** the render equals the pre-3b render (DeckMixer straight to the output) delayed by exactly 72 frames, with max error 0.
+  - **FX off:** from 50 ms plus 72 frames after the request, the output equals the no-effect render, with max difference 0.
+  - **Runs:** the check passed 10 of 10 consecutive runs (exit 0). `npm run build`, `npm test` (884 of 884), `npm run check` and `npm run check:browser` passed (exit 0).
+
+**NOT TESTED:**
+- listening and physical output;
+- a live (non-offline) AudioContext under load, and the worklet's real-time CPU headroom;
+- the Studio FX buttons driven in a browser;
+- the phone stream with the limiter in the path;
+- Safari, Firefox, macOS and Linux.
