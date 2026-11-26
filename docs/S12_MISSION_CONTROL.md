@@ -20,7 +20,7 @@ The embedded page uses its existing `DeterministicDj`, `SmallPlayer`, Web Audio 
 
 The MC adapter accepts only HTTP loopback DJ/Studio URLs and known pack selectors. Only the map page's CSP permits these loopback child frames; scripts remain self-hosted and other dashboard pages/API replies keep their existing policy. No private assets, chat contents, activity signals, tokens or arbitrary server commands are added to this seam.
 
-The existing folder player is paused and its remembered play intent cleared before any DJ frame loads. The folder control is hidden while connected. Disconnect first removes the DJ frame, then restores the stopped folder control.
+The existing folder player is paused and set to off before any DJ frame loads, retaining its last nonzero volume so one later speaker click can play it. The folder control is hidden while connected. Disconnect first removes the DJ frame, then restores the stopped folder control.
 
 ## Failure and recovery
 

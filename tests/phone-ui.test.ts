@@ -80,6 +80,9 @@ test('the phone host launcher uses the autoplay flag, a throwaway profile and ne
   assert.ok(win[0]!.endsWith('msedge.exe') && win.some(path => path.endsWith('chrome.exe')), 'Edge first, Chrome as fallback');
   assert.equal(findBrowser('win32', {ProgramFiles: 'C:\\PF'}, path => path.endsWith('chrome.exe')), 'C:\\PF\\Google\\Chrome\\Application\\chrome.exe');
   assert.equal(findBrowser('linux', {PATH: '/nowhere'}, () => false), null);
+  const linux = browserCandidates('linux', {PATH: '/one:/two'});
+  assert.equal(linux[0], '/one/microsoft-edge');
+  assert.equal(linux.at(-1), '/two/chromium-browser');
   assert.deepEqual(parseHostArgs([]), {browser: null, open: true, minimized: true, ffmpeg: 'ffmpeg'});
   assert.deepEqual(parseHostArgs(['--no-browser', '--visible']), {browser: null, open: false, minimized: false, ffmpeg: 'ffmpeg'});
   assert.equal(typeof parseHostArgs(['--bogus']), 'string');

@@ -12,7 +12,7 @@ import {existsSync} from 'node:fs';
 import {mkdtemp, rm} from 'node:fs/promises';
 import type {Server} from 'node:http';
 import {tmpdir} from 'node:os';
-import {delimiter, join, resolve} from 'node:path';
+import {join, resolve, posix, win32} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {createDemoServer} from './serve.js';
 import {createPhoneRelay, DEFAULT_DJ_ORIGINS, DEFAULT_RELAY_PORT, ffmpegEncoder, studioSetPageUrl} from './phone-relay.js';
@@ -25,14 +25,14 @@ const DEMO_PORT = 4173;
 export function browserCandidates(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): string[] {
   if (platform === 'win32') {
     const roots = [env['ProgramFiles(x86)'], env['ProgramFiles'], env['LOCALAPPDATA']].filter((value): value is string => !!value);
-    return [...roots.map(root => join(root, 'Microsoft', 'Edge', 'Application', 'msedge.exe')),
-      ...roots.map(root => join(root, 'Google', 'Chrome', 'Application', 'chrome.exe'))];
+    return [...roots.map(root => win32.join(root, 'Microsoft', 'Edge', 'Application', 'msedge.exe')),
+      ...roots.map(root => win32.join(root, 'Google', 'Chrome', 'Application', 'chrome.exe'))];
   }
   if (platform === 'darwin') {
     return ['/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'];
   }
   const names = ['microsoft-edge', 'microsoft-edge-stable', 'google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser'];
-  return (env['PATH'] ?? '').split(delimiter).filter(Boolean).flatMap(dir => names.map(name => join(dir, name)));
+  return (env['PATH'] ?? '').split(posix.delimiter).filter(Boolean).flatMap(dir => names.map(name => posix.join(dir, name)));
 }
 
 export function findBrowser(platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env,

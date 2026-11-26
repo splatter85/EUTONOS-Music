@@ -87,7 +87,16 @@ test('folder validation accepts a plain local folder and canonicalises it', asyn
   const ok = await validateFolderPath(` "${dir}" `);
   assert.match(ok.id, /^folder-[0-9a-f]{12}$/);
   assert.equal(ok.canonical.toLowerCase(), dir.toLowerCase());
-  assert.equal((await validateFolderPath(dir.toUpperCase())).id, ok.id, 'case alias gives the same id');
+  if (process.platform === 'win32' || process.platform === 'darwin') {
+    assert.equal((await validateFolderPath(dir.toUpperCase())).id, ok.id, 'case alias gives the same id');
+  } else {
+    await assert.rejects(validateFolderPath(dir.toUpperCase()),
+      (error: unknown) => error instanceof SourcePathError && ['missing', 'link'].includes(error.code));
+    const upper = join(dir, 'Case'), lower = join(dir, 'case');
+    await mkdir(upper); await mkdir(lower);
+    assert.notEqual((await validateFolderPath(upper)).id, (await validateFolderPath(lower)).id,
+      'distinct case-sensitive folders keep distinct identities');
+  }
 });
 
 test('folder validation refuses UNC, device, relative, reserved, missing, file, empty and control-character paths', async t => {

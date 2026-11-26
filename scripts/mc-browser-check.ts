@@ -117,10 +117,14 @@ try {
   const released = await context.newPage(); await released.goto(musicOrigin+'/');
   assert.equal(await released.evaluate(async () => (await navigator.locks.query()).held?.filter(l => l.name === 'eutonos-music-s02-playback').length), 0);
   await released.close();
+  await page.getByRole('button',{name:'Close DJ',exact:true}).click();
+  await page.locator('.gv-volume-button').click();
+  await page.waitForFunction(()=>(window as any).mcGalaxyView.music().playing, null, {timeout: 2500});
+  await page.getByLabel('EUTONOS Music DJ',{exact:true}).click();
   await page.getByRole('button',{name:'Connect DJ',exact:true}).click();
   await page.waitForFunction(()=>document.querySelector('.mc-dj-status')?.textContent?.startsWith('Connected. Requested:'));
   assert.equal(await page.frameLocator('.mc-dj-frame iframe').locator('body').evaluate(()=>(window as any).audioContexts),0);
-  report.checks.push('disconnect destroys the DJ; reconnect starts stopped and never resumes folder playback');
+  report.checks.push('disconnect destroys the DJ; one explicit speaker click resumes folder playback; reconnect starts stopped');
 
   await page.setViewportSize({width:390,height:844});
   const rect=await page.locator('.mc-dj-panel').boundingBox(); assert.ok(rect && rect.x>=0 && rect.x+rect.width<=391);
