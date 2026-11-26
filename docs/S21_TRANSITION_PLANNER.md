@@ -734,7 +734,7 @@ Replay compares only historically recorded measurement fields; newly available c
 
 ## Tempo bridges and tails (engine increment 7)
 
-Status: built on branch `work/emf-s21-inc7-bridges`, Windows only, not merged. Engineering evidence only, on synthetic songs. Listening is NOT TESTED.
+Status: merged into local main at `15d661e`, Windows only, not pushed. Engineering evidence only, on synthetic songs. Listening is NOT TESTED.
 
 **Idea.** A large tempo gap (17–42%) can be bridged without a hard cut. The DJ uses measured bars that make a bridge possible: a drum-less run, or a drum-heavy bar it can loop. Every bridge is a route-free candidate. It declares its own claims and is judged by the unchanged pre-check, with the same frozen true-peak ceiling. When its evidence is missing, the bridge refuses (`unavailable`). It never falls back to a cut, and the ladder's last rung is still the shortest layered entry.
 
@@ -833,7 +833,7 @@ Status: built on branch `worktree-agent-a3617d6ec8aed19f5`, Windows only. Engine
 
 ## Learning (engine increment 6)
 
-Status: built on branch `work/emf-s21-inc6-learning`, Windows only, pending coordinator review and merge. Engineering evidence only; listening is NOT TESTED. Nothing below says a learned choice sounds better.
+Status: merged into local main at `2a410b6`, Windows only, not pushed. Engineering evidence only; listening is NOT TESTED. Nothing below says a learned choice sounds better.
 
 **Idea.** Ratings nudge which already-safe plan is picked. They never decide whether a plan is safe. The learner only reorders or reweights candidates that have already passed the evaluator, and only within a fixed bound.
 
@@ -871,7 +871,7 @@ Learning only acts once booth settings are applied and explore is on. A manual (
 
 ## Audition panel and S24 hooks (engine increment 8)
 
-Status: built on branch `work/emf-s21-inc8-audition`, Windows only, pending coordinator review and merge. Engineering evidence only, on synthetic songs. Listening is NOT TESTED: nothing here says an auditioned clip sounds good, and no owner listening was done.
+Status: merged into local main at `e91a554`, Windows only, not pushed. Engineering evidence only, on synthetic songs. Listening is NOT TESTED: nothing here says an auditioned clip sounds good, and no owner listening was done.
 
 **Idea.** The owner can hear and rate the engine's candidates for any two songs without playing a set. A rating made here feeds increment 6 learning the same way a live rating does. The live DJ is unchanged: `src/player.ts` is not edited, so live output stays identical for existing flows. Pair search stays off by default.
 

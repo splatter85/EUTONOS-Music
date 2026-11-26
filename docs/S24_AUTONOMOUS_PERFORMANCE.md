@@ -1,6 +1,6 @@
 # S24 autonomous performance
 
-EMF-S24 (shown as S20 in older owner notes) lets the set DJ add small performance gestures on its own: section-aware sweetening (echo or reverb throws, risers, impacts) and short teaser cues of the next song. It builds on the [S22 performance controls](S22_PERFORMANCE.md) and the read-only engine hooks in [S21](S21_TRANSITION_PLANNER.md). Built on `work/emf-s24-autonomous`, not merged. Listening, a real phone and physical output are NOT TESTED.
+EMF-S24 (shown as S20 in older owner notes) lets the set DJ add small performance gestures on its own: section-aware sweetening (echo or reverb throws, risers, impacts) and short teaser cues of the next song. It builds on the [S22 performance controls](S22_PERFORMANCE.md) and the read-only engine hooks in [S21](S21_TRANSITION_PLANNER.md). Merged into local main at `da554b0` (Windows only, not pushed; [handoff](handoffs/EMF-S24-HANDOFF.md)). Listening, a real phone and physical output are NOT TESTED.
 
 ## Switches
 

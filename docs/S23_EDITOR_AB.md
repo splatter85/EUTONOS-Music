@@ -1,6 +1,6 @@
 # EMF-S23 transition editor, blind A/B and rating-driven learning
 
-Status: built on `work/emf-s23-editor-ab` (display S21). Not merged. Windows only. Engineering checks only: **listening, a real phone and real devices are NOT TESTED**. Counts of choices and ratings are never a listening result.
+Status: merged into local main at `8eb0bb4` (display S21; not pushed; [handoff](handoffs/EMF-S23-HANDOFF.md)). Windows only. Engineering checks only: **listening, a real phone and real devices are NOT TESTED**. Counts of choices and ratings are never a listening result.
 
 S23 adds four owner tools on top of the [S21 transition planner](S21_TRANSITION_PLANNER.md) audition panel (engine increment 8) and the learning path (increment 6). None of them changes what the live DJ does unless the owner pins a handover or Learning is on and there are A/B choices. With no pins, no A/B data and default settings, the live plan record is bit-identical to before (a Node test compares the records).
 
