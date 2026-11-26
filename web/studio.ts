@@ -45,6 +45,9 @@ import {SourcesCard} from './dj-sources-ui.js';
 import {songSourceText, stampOfSong, type PairSourceStamp, type PoolSong} from './dj-sources.js';
 import {phoneTransition as basePhoneTransition} from './phone-transition.js';
 import {phonePerformance} from './phone-performance.js';
+import {AuditionPanel} from './audition-panel.js';
+import {browserMixPreparation} from '../src/mix-transition.js';
+import {settingsStamp, transitionSettingsOf} from './dj-settings.js';
 /**
  * Part B: the phone handover card with the mix-structure@1 position ("leaves in the breakdown at bar 33,
  * enters Hazy Harbor at its first drop (bar 17)") and which candidates were tried first and why. Added here
@@ -143,6 +146,8 @@ let ownership: Promise<void> | null = null, releaseLock: (() => void) | null = n
 const preview = $<HTMLAudioElement>('preview');
 let previewing: string | null = null;
 let previewEpoch = 0;
+/** Engine increment 8: the offline audition panel (set page only). Its own preview context; never the live master. */
+let auditionPanel: AuditionPanel | null = null;
 
 function releaseOwnership(): void { ++leaseEpoch; releaseLock?.(); releaseLock = null; ownership = null; }
 function acquireOwnership(): Promise<void> {
@@ -160,7 +165,8 @@ function acquireOwnership(): Promise<void> {
 const djActive = (): boolean => !!dj && ACTIVE.includes(dj.snapshot().player.state);
 const samplerActive = (): boolean => !!sampler && ACTIVE.includes(sampler.snapshot().state);
 /** One owner: stop whatever else is sounding before `kind` starts. */
-async function takeOver(kind: 'dj' | 'sampler' | 'preview'): Promise<void> {
+async function takeOver(kind: 'dj' | 'sampler' | 'preview' | 'audition'): Promise<void> {
+  if (kind !== 'audition') auditionPanel?.stop();
   if (kind !== 'preview' && previewing) stopPreview();
   if (kind !== 'sampler' && samplerActive()) { sampler!.stop(); renderSampler(); }
   if (kind !== 'dj' && djActive()) await send({type: 'transport', action: 'stop'});
@@ -797,6 +803,7 @@ function renderSet(): void {
     : autoNote || 'Auto is off. When on, it moves to the next queued song every N bars from where each song came in, then stops at the end of the set (or loops).');
   const songs = loaded?.pack.assets.filter(a => a.source_kind === 'recording') ?? [];
   setSongList?.render(songs);
+  auditionPanel?.renderSongs(songs);
 }
 
 // ---------- phone (S17 relay, Studio set page) ----------
@@ -842,6 +849,19 @@ if (isSet) {
     send: action => send({type: 'perform', action}),
     dossierGrid: async asset => dossierGridHint(await dossiers?.store.lookup(identityOfAsset(asset)).catch(() => null) ?? null)});
   $('set-perform').hidden = false;
+  // Engine increment 8: audition panel. Reads the set and the booth settings; rates through the same feedback store.
+  auditionPanel = new AuditionPanel({host: $('set-audition-card'), loaded: () => loaded, cache: setAnalyses!, runtime: browserMixPreparation,
+    precheck: browserMixPrecheck, liveBusy: djActive,
+    currentPair: () => { const s = dj?.snapshot(); return {from: s?.player.now[0] ?? null, to: s?.control.queue[0]?.trackId ?? null}; },
+    booth: () => {
+      const settings = settingsStore?.get();
+      return settings ? {settings: transitionSettingsOf(resolveDjSettings(settings, urlPairSearch)), stamp: settingsStamp(settings, urlPairSearch)} : null;
+    },
+    priors: () => priorsStore?.get() ?? null,
+    claimOutput: async () => { await takeOver('audition'); await acquireOwnership(); },
+    outputReleased: () => { if (!djActive() && !samplerActive() && !previewing) releaseOwnership(); },
+    rate: entry => store.rate(entry).then(outcome => { void priorsStore?.refresh(); return savedWording(outcome); }),
+    volume: () => muted ? 0 : Number(volume.value), titleOf});
 }
 function runPhoneCommand(command: PhoneCommand): string {
   renderDj();
@@ -1229,7 +1249,7 @@ function renderGenerator(): void {
 function stopPreview(): void {
   ++previewEpoch;
   preview.pause(); preview.removeAttribute('src'); previewing = null;
-  if (!djActive() && !samplerActive()) releaseOwnership();
+  if (!djActive() && !samplerActive() && !auditionPanel?.ownsOutput) releaseOwnership();
   renderTakes();
 }
 async function togglePreview(take: Take): Promise<void> {
@@ -1296,12 +1316,14 @@ document.addEventListener('visibilitychange', () => {
   }
   if (sampler && ['loading', 'scheduled', 'playing'].includes(sampler.snapshot().state)) void sampler.pause().catch(() => undefined);
   if (previewing) stopPreview();
+  auditionPanel?.stop();
 });
 window.addEventListener('pagehide', () => {
   phoneAuto?.end();
   phoneStream?.stop();
   const a = dj, b = sampler; dj = null; djPlayer = null; sampler = null;
   void a?.dispose().catch(() => undefined); void b?.dispose().catch(() => undefined);
+  void auditionPanel?.dispose();
   stopPreview(); releaseOwnership();
 });
 function tick(): void {
@@ -1310,7 +1332,7 @@ function tick(): void {
   if (currentTab === 'dj') renderDj();
   if (currentTab === 'produce') renderSampler();
   const idle = (s: string | undefined) => !s || ['idle', 'ended', 'closed'].includes(s);
-  if (ownership && !previewing && idle(dj?.snapshot().player.state) && idle(sampler?.snapshot().state)) releaseOwnership();
+  if (ownership && !previewing && !auditionPanel?.ownsOutput && idle(dj?.snapshot().player.state) && idle(sampler?.snapshot().state)) releaseOwnership();
 }
 function frame(): void { tick(); requestAnimationFrame(frame); }
 // Some embedded or occluded windows stop animation frames; keep the clock reconciling anyway.

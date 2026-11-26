@@ -868,3 +868,90 @@ Learning only acts once booth settings are applied and explore is on. A manual (
 **Checks.** `tests/engine-learning.test.ts`: rating map and versions; same ratings in any order give identical bytes; a tampered snapshot fails its hash; cuts are never learned and are refused on a menu; simulated ratings move the preferred arm the expected way and never past ±0.2; a 0.6 lead cannot be overturned; no draw below the floor over 300 seeds; the explore cap over 5,000 seeded handovers with random fallbacks; plan, feedback and settings compatibility; the snapshot file (atomic write, delete returns the defaults, size, invalid and junction refusal); the relay endpoint; the report. `tests/engine-learning-player.test.ts` runs four consecutive handovers through the real player and checks the recorded kinds, chance, prior hash, the cap and that learning off never uses the priors.
 
 **Known limits.** Cap history is per session and resets on reload. Shadow pair search does not apply learning. The device weighting for low-end tags is not implemented. Key-relation and energy-direction buckets wait for recorded data. The rating values and the ±20% bound are first guesses for the owner to revisit. Listening is NOT TESTED.
+
+## Audition panel and S24 hooks (engine increment 8)
+
+Status: built on branch `work/emf-s21-inc8-audition`, Windows only, pending coordinator review and merge. Engineering evidence only, on synthetic songs. Listening is NOT TESTED: nothing here says an auditioned clip sounds good, and no owner listening was done.
+
+**Idea.** The owner can hear and rate the engine's candidates for any two songs without playing a set. A rating made here feeds increment 6 learning the same way a live rating does. The live DJ is unchanged: `src/player.ts` is not edited, so live output stays identical for existing flows. Pair search stays off by default.
+
+**Parts and versions.**
+
+| Part | Version | Where |
+| --- | --- | --- |
+| Audition engine | `engine-audition@1` | `web/engine-audition.ts` (`AUDITION_LIMITS`) |
+| Read-only S24 hooks | `engine-hooks@1` | `web/engine-hooks.ts` (`ENGINE_HOOK_LIMITS`) |
+| Panel (DOM only) | none | `web/audition-panel.ts`; wired in `web/studio.ts`, `web/studio.html` (`#set-audition`) and `web/studio.css` |
+
+**Behaviour.**
+- **Pick.** Two song pickers on the Studio set page, or **Use current pair** (the playing song and the queue head, read only).
+- **List.** The panel lists up to 16 candidates, best first. It uses the same generator (`engine-candidates@1`) and stage-1 model (`engine-model@2`) as the pair search, with the booth's allowed styles and maximum stretch. Only the best candidate of each recipe key is shown (each layered style and bridge key counts separately). Cuts are never generated. Each row shows:
+  - the recipe label;
+  - where A leaves and where B enters (bar, seconds, section);
+  - the model score;
+  - a tempo-bridge label when the candidate is a bridge;
+  - the learned term (`meanTerm`, at most ±0.2) and how many ratings the family arm has;
+  - the claims the evaluator will judge (`recipe-claims@3`, route-free keys mapped as the pre-check maps them).
+
+  Listing is allowed at any time; it renders and plays nothing.
+- **Check & play.**
+  1. The planner builds exactly that candidate (the same `candidate` input the pair search uses).
+  2. The incoming, loop or bridge render is prepared the way the set player prepares it.
+  3. The unchanged pre-check (`live-mix-precheck@1`, the browser Worker) judges it.
+  4. If it passes (PASS or WARN), the clip is the evaluator's own offline render (`renderTransition`) over exactly the pre-check window (pre-roll, overlap and tail, about 10 s on the synthetic set), made from the same prepared audio that was checked.
+
+  The clip plays in a separate preview `AudioContext`, source → gain → that context's destination. It never touches the live master, the effect rack, the limiter or the phone stream tap.
+- **Rate.** Love, like, OK or dislike. The rating is saved through the same feedback store as live ratings: the PC file through the relay, or this browser only. The learning priors are then refreshed. The plan record is a normal `em.transition-plan.v1` record:
+  - mode `manual`;
+  - the booth settings stamp;
+  - a first "why" line saying it was rated from the audition panel as an offline preview, not a live handover.
+
+  The rating carries the same stamp, and `descriptorOfRecord` learns from it like any non-cut plan.
+- **Never.** The panel never changes the live queue, the live plan or the pair-search table.
+
+**S24 hooks (`engine-hooks@1`).** These are typed, read-only and unused by automation: nothing in the player or the Studio calls them.
+- `engineOpportunities(input)` takes dossiers and grids (`auditionHookInput(pair)` builds the input).
+- `opportunitiesFromTable(table, fromDossier, toDossier, rate)` takes an existing pair-search table, for example `SmallPlayer.pairPlanTable()`, and does not change it.
+
+Both return plain data stamped `schedules: false`:
+- the best candidate (the best modelled one, or from a table the best checked PASS/WARN);
+- both songs' sections;
+- teaser opportunities, with `intent: 'not-wired'`: B sources (drops, else sections at or above B's median energy) and A windows (breakdowns, builds or quieter sections between the earliest effect and the best exit);
+- sweetening points: the best exit and entry, and B's boundary entry cues as impact candidates.
+
+These rules are engineering heuristics over heuristic section labels. S22's `teaser-cue` intent stays refused as not-wired.
+
+**Ambiguity decisions (engineering choices, open to owner change).**
+1. **Live only?** The architecture allows offline rendering (the evaluator renderer is plain JavaScript), so the preview is offline. Still, checking and playing are **refused while the set player is loading, scheduled, playing or paused**, with a message. The output has one owner, the render runs on the page's main thread, and a paused set still owns the output. Starting the DJ, the sampler or a take preview stops the audition. While the audition takes or holds the single-tab lock, the page does not release it.
+2. **Rejected candidates.** Only PASS or WARN candidates can be played. FAIL and unavailable candidates are shown with their reasons but never heard, because auditioning rejected candidates is still an open owner decision.
+3. **Exit floor.** An offline pair has no playhead, so exits are taken from the second half of A (and at least bar 8). A set mixes out late.
+4. **Clip.** The clip is the evaluator's render, not the live browser graph. Manual controls, the effect rack and the master limiter are not in it. A clip with any sample above 1.0 is refused rather than limited (the plan already had to pass the −1 dBTP pre-check).
+5. **Ratings feed learning like live ones.** An audition rating is marked by mode `manual` plus the audition "why" line. It is not weighted differently from a live rating; a separate weight would be a new learning version.
+6. **Paired A/B.** Hidden-label paired A/B comparisons are left to S23 (design §7.3). This panel rates one candidate at a time, so no paired choices are logged yet.
+
+**Unchanged.** No automatic behaviour change. No automatic hard cut. WSOLA 0.85–1.15, the −1 dBTP ceiling, relay auth and the phone allowlist are unchanged (`scripts/phone-relay.ts` and `web/phone-protocol.ts` are not edited).
+
+**Checks.**
+- `tests/engine-audition.test.ts` runs on synthetic songs through the real analysis, planner, render, inline pre-check and evaluator renderer. It covers:
+  - candidate listing: ranked, one per recipe, no cut, annotations;
+  - determinism of the list, plan record id and clip samples;
+  - FAIL, unavailable and refused results are never played;
+  - preview isolation in the audio double: a live player with a stream tap gets no new nodes, connections or starts, and its state and pair search are unchanged, while the preview connects only source → gain → its own destination;
+  - rating: booth stamp on record and rating, the rating counted by `buildPriorSnapshot`, a love raising that family's term, and the latest rating per plan counting;
+  - hook shapes, determinism and table read-only behaviour.
+- `scripts/audition-browser-check.ts` (appended to `check:browser`) uses real Chromium and the real pre-check Worker. It checks that:
+  - the panel renders and lists candidates for a fixture pair;
+  - a preview render completes and starts;
+  - a rating is recorded;
+  - checking is refused while the set plays;
+  - pair search stays off;
+  - there is no horizontal scroll at 390 px.
+
+**Known limits.**
+- Windows only.
+- Real songs, real audio output and listening are NOT TESTED.
+- The clip covers only the pre-check window, not the whole song approach.
+- Rendering runs on the main thread, so the page can pause briefly for long candidates.
+- On the synthetic 120/120 pair the generator offered only route-free and layered candidates, so a beatmatched analyzed candidate was not auditioned in the browser check.
+- Decoded audition songs (up to 4) are held in the preview context until page hide.
+- The teaser and sweetening data are unvalidated heuristics for S24.
