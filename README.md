@@ -2,7 +2,7 @@
 
 **First make a simple standalone music system work. Then connect Mission Control.**
 
-**Status (2026-11-25, local source):** EMF-S19 transitions, EMF-S20 decks/cache/live pre-check and EMF-S21 transition-planner engine increments 1-5 are integrated into local main (reviewed branch fast-forwarded at `2bf1b33`). The two known settings-sync and cross-source dislike defects remain assigned, not fixed. S17 phone streaming, S18 set mode, S14/S15 transitions, and EMS-S01/EMF-S16 rated export/intake remain integrated for engineering scope. The first S11 library increment provides exact recipe replay and Studio pattern save/restore; legacy pages remain unwired. See [Current Tasks](docs/CURRENT_TASKS.md) and [coordinator review](docs/reviews/EMF_S21_INC4_5_COORDINATOR_REVIEW_20261118.md). Formal S10 listening and S12 Mission Control remain distinct; full release acceptance is not established.
+**Status (2026-11-26, local source):** S11 library/page/history wiring and S12 actual Mission Control source integration are complete for their assigned engineering scopes. S21 through increment 8, S22, S24 and S23 were already integrated. EMF17 coordinator review is KEEP after corrections; Windows core/browser and Linux core checks pass. S13/EMF18 remains paused on Linux browser provisioning, offline Mac and physical/listening/endurance qualification. No release acceptance or deployment is implied. See [Current Tasks](docs/CURRENT_TASKS.md), the [S12 connection guide](docs/S12_MISSION_CONTROL.md) and [S13 handoff](docs/handoffs/EMF-S13-HANDOFF.md).
 
 **Owner feedback (2026-11-25):** The current Music Studio AI-assisted songs are enjoyable, and the DJ transitions are liked but could improve. This is qualitative feedback, not a controlled listening test of the newly integrated build. Previous Windows full gates passed (784 tests, 782 pass, two expected TODOs; Chromium exit 0). Fresh build, focused regressions and golden replay passed on the identical source. Real-phone, physical-device and cross-OS qualification remain open. Node 24 or newer is required; the owner-local real-FL pack is never published. Integrated source has not been deployed.
 
@@ -62,6 +62,7 @@ A **tiny standalone app** exposes requests to the DJ. The current demo provides 
 - [S19 transitions](docs/S19_TRANSITIONS.md)
 - [S09 real FL import](docs/S09_FL_IMPORT.md)
 - [S11 library and recipe studies](docs/S11_LIBRARY.md)
+- [S12 Mission Control connection](docs/S12_MISSION_CONTROL.md)
 - [S02 Web Audio player](docs/S02_PLAYER.md)
 - [S08 FL Studio authoring MCP](docs/S08_FL_AUTHORING.md)
 - [Unified FL Studio MCP + operating guide](docs/FL_AGENT_CONTROL.md)

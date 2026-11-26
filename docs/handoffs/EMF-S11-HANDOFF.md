@@ -1,3 +1,49 @@
+# EMF-S11 — page library and playback history handoff
+
+**Campaign:** EMF / `campaign-emf-001`
+
+**Slice:** EMF-S11 (display S22)
+
+**Disposition:** COMPLETE for assigned engineering scope, 2026-11-26; wider parent acceptance remains open
+
+**Environment:** PC Windows implementation/browser checks; exact-source Linux core checks
+
+**Base:** `8eb0bb4ca6aea79321282d9d3c36737c6f676939`
+
+**Implementation:** `53f36a8e54c7a5079bf02cd5c480ec90860f6cc3`; final qualification corrections `97e57be23a8c3f3d2f953e03d71384c8a729a0bc`
+
+**Integration:** final implementation fast-forwarded into local Music main and read back; accompanying documentation commit is reported in chat
+
+**Publication:** local Git only; no remote push
+
+## Assignment and delivered changes
+
+Complete the remaining page/persistence/history wiring after the already-integrated eight-study breadth work. `web/page-library.ts` now connects the legacy DJ, sampler and Studio to the existing IndexedDB store. Sampler save/open captures an exact replay and opens it stopped. Studio retains its existing saved-pattern controls. Explicit volume/mute changes persist, and a late initial load cannot overwrite a newer local gesture or create audio.
+
+`src/library.ts` accepts v1 without writing and emits v2 only for a successful requested mutation. Recording observations pin the exact catalogue and media hashes; recipes retain their exact seed/plan contract. History observes actual running voices and frame intervals. Prepared/suspended/future sources do not become starts; pause/resume preserves one playback identity. Bounds remain 16 packs, 64 vibes, 256 history events and 2 MiB; page writes have a 64-observation queue and three CAS attempts. Invalid/future stores stay intact, and storage failures stay out of transport.
+
+The existing breadth recipes, explicit study-as-bridge refusal and graph/recency advice remain. Recording events do not become recipe recency votes. No new genre taste claim, audio source or renderer was introduced. The [guide](../S11_LIBRARY.md) explains schema rollback and best-effort unload limits.
+
+## Verification and evidence
+
+The focused library/page Node tests passed **19/19**. The actual page browser check passed **5 groups**, covering exact sampler save/reload with no AudioContext, pause/resume identity, recording history, shared Studio history, 390px layout and preserved corrupt storage while playback remains available. The full gate matrix is retained in [S13](EMF-S13-HANDOFF.md#verification-and-limits) and [qualification evidence](../evidence/emf-final-20261126/qualification.json).
+
+Original repository fixture WAVs were reused and verified; native/offline renders ran on Windows. **Physical output and human listening were not tested.** Owner-local FL material was not copied, auditioned or published. No real FL session ran.
+
+## Review, risks and recovery
+
+Coordinator assembled review: KEEP for this declared scope after qualification corrections. The history is renderer evidence, not proof of hearing audio; a crash or unobserved terminal interval is not reconstructed. A v1-only application refuses a v2 store, so rollback does not imply downgrade. Catalogue capacity is explicit rather than silently evicting saved material. Unknown storage stays available for owner recovery.
+
+## Next handoff
+
+S12 was implemented and integrated in the same assignment. **Exactly one next actionable slice is EMF-S13 / EMF18**, CLOUD + PC: provision the missing Linux browser, bring the Mac online and qualify the pinned source on those hosts, then record actual Windows listening/device results. First run `npm run check` and `npm run check:browser` from the checked source. The owner’s release decision remains EMF19. Existing unrelated working changes were preserved.
+
+---
+
+## Historical first-increment handoff — 2026-11-07
+
+The original handoff below is retained verbatim as an as-of record. Its unwired-page and remaining-work statements are superseded by the checkpoint above.
+
 # EMF-S11 — library, saved recipes and recipe studies (first increment) handoff
 
 **Campaign:** EMF / `campaign-emf-001`  

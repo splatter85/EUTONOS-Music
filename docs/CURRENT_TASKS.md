@@ -2,6 +2,29 @@
 
 Document ID: `EM-D010`
 
+## Current pickup — 2026-11-26
+
+The owner’s next-four-stage assignment advanced **EMF-S11, EMF-S12, EMF17 and available EMF18 qualification**. The [EMF campaign](campaigns/EMF_INITIAL_INFRASTRUCTURE.md#four-checkpoint-continuation--2026-11-26) is the sole status owner. Only S11, S12 and S13 remained as numbered slices; EMF17 and EMF18 are existing checkpoints within S13.
+
+| Work | Current result |
+| --- | --- |
+| S21 / S22 / S24 / S23 | Already integrated before this assignment. S21 increment 8 merge `e91a554`, S22 `8de4a75`, S24 `da554b0`, S23 `8eb0bb4`. Both earlier assigned defects were fixed at `d8b681b`; stale queue wording below is historical. |
+| S11 (display S22) | Assigned page/library/history engineering scope complete. Existing breadth retained. [Handoff](handoffs/EMF-S11-HANDOFF.md). |
+| S12 (display S23) | Actual MC source integration complete in both local main targets. [Use/limits](S12_MISSION_CONTROL.md), [handoff](handoffs/EMF-S12-HANDOFF.md). |
+| EMF17 | Coordinator assembled review KEEP after corrections; optional production jobs DEFER. [Review](reviews/EMF_FINAL_ASSEMBLED_REVIEW_20261126.md). |
+| S13 / EMF18 | Partial qualification; paused on missing Linux browser, offline Mac and actual device/listening/endurance checks. [Handoff](handoffs/EMF-S13-HANDOFF.md). |
+| EMF19 | Open. No release acceptance was requested or inferred. |
+
+**Verified implementation:** Music `97e57be23a8c3f3d2f953e03d71384c8a729a0bc` and companion EUTONOS `c5e0c68f661be446a2be0177d03544e80d06ddbe` are integrated into local `main`. Windows final core **953/953**, full Chromium gate at the initial implementation and final five-group MC gate pass; Linux final core **953/953** and fixture/demo checks pass. Linux browser gate exits 1 because its browser is absent and download returns HTTP 403. Mac offline. Existing dirty files were preserved byte-for-byte; no push or deployment.
+
+**One next executable slice:** **S13 / EMF18**, on an available Mac/Linux browser runtime and the owner’s Windows output device. First run `npm run check` and `npm run check:browser` at the pinned source, then record actual device/build/listening results with the [scorecard](S10_LISTENING_SCORECARD.md). The live MC installation must deliberately receive its companion source before its runtime can be qualified. Existing S10 owner feedback remains historical and does not close EMF19. Campaign effort percentage is unknown.
+
+Every slice has a detailed handoff and a mini handoff in the closing chat. Native board changes use the CLI; this page remains hand-written. Effective automatic delegation remains off.
+
+## Historical checkpoint snapshots
+
+The following snapshots preserve earlier evidence and next steps. Their descriptions of unfinished/integrated work are as of their stated dates and are superseded by the current pickup above.
+
 **EMF-S22 performance controls COMPLETE for engineering scope (2026-11-25, Windows, local main only):** increments 2a, 3a, 1, 2b, 3b and 4 are merged into local `main` (latest merge `8de4a75`; earlier merges `2d5bc9f`, `fcbec48`, `536fc4d`, `268d601`, `2a729d9`). **899/899** Node tests; `npm run check` and `npm run check:browser` exit 0 on `8de4a75` (Windows 11, Node 26, Chromium 151). Delivered: manual beat jump, hot cues, slip loops, roll, live nudge, effect rack and true-peak limiter in set mode, phone FX off only, and off-by-default engine intents for S24. **Not pushed.** Listening, physical output, a real phone, a live AudioContext under load and other OSes NOT TESTED. [Guide](S22_PERFORMANCE.md), [handoff](handoffs/EMF-S22-HANDOFF.md). Next: S21 increment 8 (audition panel), then S24, then S23.
 
 **Latest EMF-S21 integration checkpoint (2026-11-25):** Main fast-forwarded from `9140b66` to `2bf1b335549d3d4413f5fd3c7111f04975b5e9e7`; increments 1-5 integrated. Existing 61 board items and two new planned Quick records retained; pre-existing RAM links and all 41 RAM file hashes preserved. Source/test paths match the reviewed branch. Previous full Windows gates: 784 tests (782 pass, 2 TODO), Chromium exit 0. Fresh isolated build, focused regressions and golden replay exited 0; the two TODOs reproduced. Assigned, not fixed: `quick-music-settings-sync-20261118` and `quick-music-dislike-dedup-20261118`. [Native board](WORK_ITEMS.md), [review](reviews/EMF_S21_INC4_5_COORDINATOR_REVIEW_20261118.md), [engineering handoff](handoffs/CHATGPT-INC4-5-REPORT.md). **Owner feedback:** current AI-assisted Studio songs are enjoyable and transitions liked, with refinement desired. No formal listening test on integrated source, physical-device/real-phone or cross-OS qualification, push, deployment or server restart. Next: resolve the two defects, record S10 listening evidence, then admitted S22/S24/S23 work.

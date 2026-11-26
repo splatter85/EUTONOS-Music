@@ -1,0 +1,197 @@
+{
+  "recorded_on": "2026-11-26",
+  "scope": "EMF-S11, EMF-S12, EMF17 and available EMF18 qualification",
+  "music_base": "8eb0bb4ca6aea79321282d9d3c36737c6f676939",
+  "music_implementation": "53f36a8e54c7a5079bf02cd5c480ec90860f6cc3",
+  "music_final": "97e57be23a8c3f3d2f953e03d71384c8a729a0bc",
+  "music_final_tree": "93b879b1dca8bea7c60ed5594cf09a7b78a88fdf",
+  "eutonos_base": "ceb0a41f63f9ac24fbc532ac8974eee82d0e7d28",
+  "eutonos_implementation": "e4c9473aba7d0a93545eb82c64e4624601d49603",
+  "eutonos_final": "c5e0c68f661be446a2be0177d03544e80d06ddbe",
+  "review": {
+    "kind": "coordinator self-review",
+    "outcome": "KEEP after corrections for declared implemented scope",
+    "deferred": [
+      "optional production jobs",
+      "activity mapping",
+      "unperformed device/listening/operational qualification"
+    ]
+  },
+  "checks": [
+    {
+      "host": "Windows",
+      "node": "26.13.0",
+      "command": "npm.cmd run check",
+      "music": "97e57be23a8c3f3d2f953e03d71384c8a729a0bc",
+      "exit": 0,
+      "tests": 953,
+      "pass": 953,
+      "fail": 0,
+      "todo": 0,
+      "seconds": 70.748
+    },
+    {
+      "host": "Windows",
+      "chromium": "151.0.7922.34",
+      "command": "npm.cmd run check:browser",
+      "music": "53f36a8e54c7a5079bf02cd5c480ec90860f6cc3",
+      "exit": 0,
+      "scope": "complete suite including page-library; final portable and MC corrections rechecked separately"
+    },
+    {
+      "host": "Windows",
+      "command": "node --test dist/tests/dj-sources.test.js dist/tests/phone-ui.test.js",
+      "exit": 0,
+      "tests": 44,
+      "pass": 44
+    },
+    {
+      "host": "Windows",
+      "command": "npm run check:mc -- --mc-root PATH_TO_EUTONOS_SOURCE",
+      "music": "97e57be23a8c3f3d2f953e03d71384c8a729a0bc",
+      "eutonos": "c5e0c68f661be446a2be0177d03544e80d06ddbe",
+      "exit": 0,
+      "groups": 5,
+      "page_errors": [],
+      "seconds": 30.388,
+      "fixture_limit": "actual MC/Music assets; synthetic MC APIs; isolated profile"
+    },
+    {
+      "host": "Windows",
+      "command": "python tools/test_shards.py 1 --only test_mc_music_engine",
+      "eutonos": "e4c9473aba7d0a93545eb82c64e4624601d49603",
+      "exit": 0,
+      "tests": 3,
+      "pass": 3,
+      "final_delta": "folder control only; HTTP/static/CSP implementation unchanged"
+    },
+    {
+      "host": "Windows",
+      "command": "focused MC URL/status and music/Galaxy/drill JS tests",
+      "exit": 0,
+      "existing_groups": {
+        "music": 12,
+        "galaxy": 29,
+        "drill": 5
+      }
+    },
+    {
+      "host": "Linux",
+      "node": "24.22.3",
+      "command": "npm run check",
+      "music": "97e57be23a8c3f3d2f953e03d71384c8a729a0bc",
+      "tree": "93b879b1dca8bea7c60ed5594cf09a7b78a88fdf",
+      "exit": 0,
+      "tests": 953,
+      "pass": 953,
+      "fail": 0,
+      "todo": 0,
+      "seconds": 214.262,
+      "source_identity": "exact original Git commit/tree verified"
+    },
+    {
+      "host": "Linux",
+      "command": "npm run check:browser",
+      "music": "97e57be23a8c3f3d2f953e03d71384c8a729a0bc",
+      "exit": 1,
+      "seconds": 15.215,
+      "outcome": "blocked before browser checks",
+      "reason": "Playwright executable absent; system Chromium wrapper target absent; matching browser download returned HTTP 403"
+    },
+    {
+      "host": "macOS",
+      "outcome": "not run",
+      "reason": "registered host offline"
+    }
+  ],
+  "local_source_integration": {
+    "music": "97e57be23a8c3f3d2f953e03d71384c8a729a0bc",
+    "eutonos": "c5e0c68f661be446a2be0177d03544e80d06ddbe",
+    "mode": "fast-forward",
+    "heads_read_back": true,
+    "preexisting_dirty_files_unchanged": {
+      "music": 32,
+      "eutonos": 80
+    }
+  },
+  "not_performed": [
+    "public push",
+    "installation",
+    "deployment",
+    "service restart",
+    "real FL operations",
+    "owner-audio audition or publication",
+    "verified physical output",
+    "human listening",
+    "real phone",
+    "live installed MC qualification",
+    "work-session/endurance qualification",
+    "EMF19 owner release acceptance"
+  ],
+  "linux_raw_log_digests": {
+    "linux-final-check.log": {
+      "sha256": "be69e33eb7bfa2940eb5bd00ef7f0eba8a3d1dc59c6d93628a193b63048d4f01",
+      "bytes": 115293
+    },
+    "linux-final-browser.log": {
+      "sha256": "30dc640dd538bc929b2295aeb22f7cd74bcb796d86d43098ab7ad18486a93c82",
+      "bytes": 2526
+    },
+    "linux-browser-setup.log": {
+      "sha256": "2c0e84e5819a41b9dd81cb617d438a9b15d7162efc339713e1f17c6afb90df4c",
+      "bytes": 4933
+    }
+  },
+  "historical_evidence_limit": "Prior full browser and authoring/listening receipts retain their own source/date/scope; no source or acceptance is silently renewed.",
+  "windows_raw_log_digests": {
+    "windows-check.log": {
+      "sha256": "51187bb9753fd973876afb3e7bafef74fce51928153b576e79a7965ff7505014",
+      "bytes": 112191
+    },
+    "windows-browser.log": {
+      "sha256": "ab4704587b96d21e0c5ae0672dbe71f7c7111e701dde9ac91eaa8fa33ed8e0f0",
+      "bytes": 65442
+    },
+    "windows-final-check.log": {
+      "sha256": "fff5e04d3280eb3dcfc13feca6e0045de8c4eb063053d2eba047cda866c32900",
+      "bytes": 112213
+    },
+    "windows-final-mc.log": {
+      "sha256": "97a55e512245a79f09d5c9a5f57a38833fb441a3c6185375344809c6ad2b80d9",
+      "bytes": 5000
+    },
+    "mc-folder-resume-before.log": {
+      "sha256": "02e5aaec15d7ef3f8697ca7fc35868ae2c2955c5b6e68ac30cedd31a5fce9014",
+      "bytes": 158
+    },
+    "mc-folder-resume-after.log": {
+      "sha256": "b986be9a1c65b6ecce4350aed63e7602a0b5eea04faac284d8c1cc7e0d9d3e91",
+      "bytes": 4982
+    }
+  },
+  "native_board": {
+    "command": "boards batch submit",
+    "outcome": "complete",
+    "request_id": "write-batch-74d8cd350d2ae5912861d6e0",
+    "operation_id": "batch-6150af6d3c84d58501fa9eb3",
+    "readback": "verified",
+    "writes": 1,
+    "path": "docs/WORK_ITEMS.md",
+    "unrelated_records_preserved": 53,
+    "selected_statuses": {
+      "EMF-S11": "completed",
+      "EMF-S12": "completed",
+      "EMF-S13": "blocked",
+      "EMF08": "completed",
+      "EMF14": "completed",
+      "EMF17": "completed",
+      "EMF18": "blocked",
+      "campaign-emf-001": "active",
+      "quick-music-settings-sync-20261118": "completed",
+      "quick-music-dislike-dedup-20261118": "completed",
+      "EM-F-S11-PAGE-LIBRARY": "completed",
+      "EM-F-S12-MC-CONNECTION": "completed"
+    },
+    "git_boundary": "Native board retained in the main checkout with pre-existing uncommitted changes; not swept into the source/documentation commits."
+  }
+}
