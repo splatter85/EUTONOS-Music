@@ -12,7 +12,7 @@ import {lstat, mkdir, open, rename, unlink} from 'node:fs/promises';
 import {randomBytes} from 'node:crypto';
 import {join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {buildPriorSnapshot, LEARNING_POLICY, parsePriorSnapshot, serializePriorSnapshot, type PriorSnapshot} from '../web/engine-learning.js';
+import {buildPriorSnapshot, LEARNING_POLICY, parsePriorSnapshot, serializePriorSnapshot, type AbChoiceLike, type PriorSnapshot} from '../web/engine-learning.js';
 import type {TransitionFeedback} from '../web/transition-feedback.js';
 
 export const PRIORS_DIR_SEGMENTS = ['local', 'transition-priors'] as const;
@@ -95,8 +95,9 @@ export class TransitionPriorsFile {
   }
 
   /** Rebuilds the snapshot from ratings (deterministic) and writes it. */
-  async rebuild(ratings: readonly TransitionFeedback[]): Promise<{snapshot: PriorSnapshot; bytes: number}> {
-    const snapshot = buildPriorSnapshot({ratings});
+  /** EMF-S23: `abChoices` (blind A/B records) are optional; none gives exactly the ratings-only snapshot. */
+  async rebuild(ratings: readonly TransitionFeedback[], abChoices: readonly AbChoiceLike[] = []): Promise<{snapshot: PriorSnapshot; bytes: number}> {
+    const snapshot = buildPriorSnapshot(abChoices.length ? {ratings, abChoices} : {ratings});
     const {bytes} = await this.write(snapshot);
     return {snapshot, bytes};
   }

@@ -23,6 +23,9 @@ import {isDossierId} from '../web/song-dossier.js';
 import {DjSettingsFile, DjSettingsFileError} from './dj-settings-file.js';
 import {HotCueFile, HotCueFileError} from './hot-cue-file.js';
 import {TransitionPriorsFile, TransitionPriorsFileError} from './transition-priors-file.js';
+import {TransitionPinFile, TransitionPinFileError} from './transition-pins-file.js';
+import {AbChoiceFile, AbChoiceFileError} from './ab-choice-file.js';
+import {abStats} from '../web/ab-protocol.js';
 import {DjSources, SourcesError} from './dj-sources.js';
 import {isRateAction, parseTickPatch} from '../web/dj-sources.js';
 import {parseControlCommand, sanitizeDjStatus, type DjStatus, type RelayStatus,
@@ -48,6 +51,10 @@ export const LIMITS = {
   settingsBytes: 4 * 1024,
   /** One hot cue write (up to the whole 256 KiB store, which the file module caps itself). */
   cuesBytes: 260 * 1024,
+  /** EMF-S23: one transition pin write (up to the whole 64 KiB store, which the file module caps itself). */
+  pinsBytes: 162 * 1024,
+  /** EMF-S23: one blind A/B choice (two candidate summaries and a settings stamp). */
+  abBytes: 8 * 1024,
   /** One sources change (ticks, one folder path, one rating). */
   sourcesBytes: 4 * 1024,
   /** About two seconds of 256 kbit/s MP3, sent first to a new listener for fast start. */
@@ -217,6 +224,9 @@ export function createPhoneRelay(options: PhoneRelayOptions = {}): PhoneRelay {
   const cueFile = new HotCueFile(options.settingsRoot ?? options.feedbackRoot);
   // Engine increment 6: the prior snapshot lives beside the ratings (local/transition-priors/) and is rebuilt from them.
   const priorsFile = new TransitionPriorsFile(options.feedbackRoot);
+  // EMF-S23: pinned handovers live beside the hot cues; blind A/B choices beside the ratings (they feed the same priors).
+  const pinFile = new TransitionPinFile(options.settingsRoot ?? options.feedbackRoot);
+  const abFile = new AbChoiceFile(options.feedbackRoot);
   const sources = options.sources ?? new DjSources({...((options.sourcesRoot ?? options.feedbackRoot) !== undefined ? {root: (options.sourcesRoot ?? options.feedbackRoot)!} : {}), log});
   /** Time of the last phone-side request (status, live stream, control); DJ requests never set it. */
   let phoneSeenAt: number | null = null;
@@ -379,6 +389,69 @@ export function createPhoneRelay(options: PhoneRelayOptions = {}): PhoneRelay {
     try { json(response, 200, await cueFile.write(parsed, new Date(now()))); } catch (error) { cuesError(response, error); }
   }
 
+  /** Rebuilds the priors from ratings plus A/B choices. Best effort: a failure is logged and never refuses what was stored. */
+  async function rebuildPriors(): Promise<void> {
+    try {
+      const ratings = (await feedbackFile.read()).entries;
+      let choices: Awaited<ReturnType<AbChoiceFile['read']>>['entries'] = [];
+      try { choices = (await abFile.read()).entries; } catch (error) { fail(`A/B choices unreadable for priors: ${error instanceof Error ? error.message : String(error)}`); }
+      await priorsFile.rebuild(ratings, choices);
+    } catch (error) { fail(`priors rebuild failed: ${error instanceof Error ? error.message : String(error)}`); }
+  }
+  function pinsError(response: ServerResponse, error: unknown): void {
+    if (error instanceof TransitionPinFileError) {
+      if (error.code === 'invalid') json(response, 400, {error: 'invalid-pins', detail: error.message.slice(0, 160)});
+      else {
+        fail(`transition pin store: ${error.message}`);
+        json(response, error.code === 'too-large' ? 413 : 409, {error: `pins-${error.code}`});
+      }
+    } else {
+      fail(`transition pin store failed: ${error instanceof Error ? error.message : String(error)}`);
+      json(response, 500, {error: 'pins-store-failed'});
+    }
+  }
+  /** EMF-S23: GET returns the stored pins; a POST body `{pins}` merges per pair, newest `updatedAt` wins. */
+  async function pinsRequest(request: IncomingMessage, response: ServerResponse): Promise<void> {
+    if (request.method === 'GET') {
+      try { json(response, 200, await pinFile.read()); } catch (error) { pinsError(response, error); }
+      return;
+    }
+    const body = await readBody(request, LIMITS.pinsBytes);
+    let parsed: unknown;
+    try { parsed = JSON.parse(body.toString('utf8')); } catch { json(response, 400, {error: 'invalid-json'}); return; }
+    try { json(response, 200, await pinFile.write(parsed, new Date(now()))); } catch (error) { pinsError(response, error); }
+  }
+  function abError(response: ServerResponse, error: unknown): void {
+    if (error instanceof AbChoiceFileError) {
+      if (error.code === 'invalid') json(response, 400, {error: 'invalid-ab-choice', detail: error.message.slice(0, 160)});
+      else {
+        fail(`A/B choice store: ${error.message}`);
+        json(response, error.code === 'line-too-large' ? 413 : error.code === 'full' ? 507 : 409, {error: `ab-${error.code}`});
+      }
+    } else {
+      fail(`A/B choice store failed: ${error instanceof Error ? error.message : String(error)}`);
+      json(response, 500, {error: 'ab-store-failed'});
+    }
+  }
+  /** EMF-S23: GET returns the stored A/B choices and their stats; a POST body is one em.ab-choice.v1 record. */
+  async function abRequest(request: IncomingMessage, response: ServerResponse): Promise<void> {
+    if (request.method === 'GET') {
+      try {
+        const {entries, lines, skipped} = await abFile.read();
+        json(response, 200, {version: 'em.ab-choice-log.v1', entries, lines, skipped, stats: abStats(entries)});
+      } catch (error) { abError(response, error); }
+      return;
+    }
+    const body = await readBody(request, LIMITS.abBytes);
+    let parsed: unknown;
+    try { parsed = JSON.parse(body.toString('utf8')); } catch { json(response, 400, {error: 'invalid-json'}); return; }
+    try {
+      const result = await abFile.append(parsed);
+      if (!result.duplicate) await rebuildPriors();
+      json(response, 200, {ok: true, duplicate: result.duplicate, lines: result.lines, id: result.record.id});
+    } catch (error) { abError(response, error); }
+  }
+
   /** Refusals the owner can act on. Messages are fixed or built without paths; nothing private reaches the phone. */
   function sourcesError(response: ServerResponse, error: unknown): void {
     if (error instanceof SourcesError) {
@@ -532,6 +605,16 @@ export function createPhoneRelay(options: PhoneRelayOptions = {}): PhoneRelay {
       await cuesRequest(request, response);
       return;
     }
+    if (path === '/api/dj/pins') {
+      if (request.method !== 'GET' && request.method !== 'POST') { response.setHeader('Allow', 'GET, POST, OPTIONS'); plain(response, 405, 'Method not allowed'); return; }
+      await pinsRequest(request, response);
+      return;
+    }
+    if (path === '/api/dj/ab') {
+      if (request.method !== 'GET' && request.method !== 'POST') { response.setHeader('Allow', 'GET, POST, OPTIONS'); plain(response, 405, 'Method not allowed'); return; }
+      await abRequest(request, response);
+      return;
+    }
     if (path === '/api/dj/sources') {
       if (request.method !== 'GET' && request.method !== 'POST') { response.setHeader('Allow', 'GET, POST, OPTIONS'); plain(response, 405, 'Method not allowed'); return; }
       await sourcesRequest(request, response, false);
@@ -599,10 +682,7 @@ export function createPhoneRelay(options: PhoneRelayOptions = {}): PhoneRelay {
         const result = await feedbackFile.append(parsed);
         // Engine increment 6: rebuild the prior snapshot from the whole ratings file (deterministic). Best effort: a
         // failure is logged and never refuses the rating that was already stored.
-        if (!result.duplicate) {
-          try { await priorsFile.rebuild((await feedbackFile.read()).entries); }
-          catch (error) { fail(`priors rebuild failed: ${error instanceof Error ? error.message : String(error)}`); }
-        }
+        if (!result.duplicate) await rebuildPriors();
         json(response, 200, {ok: true, duplicate: result.duplicate, lines: result.lines});
       } catch (error) { feedbackError(response, error); }
       return;
@@ -757,7 +837,7 @@ export function createPhoneRelay(options: PhoneRelayOptions = {}): PhoneRelay {
     if (path === undefined) { plain(response, 404, 'Not found'); return; }
     const url = new URL(request.url ?? '/', 'http://relay.invalid');
     const handler = path.startsWith('/api/dj/')
-      ? (['/api/dj/ingest', '/api/dj/events', '/api/dj/status', '/api/dj/wanted', '/api/dj/rating', '/api/dj/ratings', '/api/dj/dossier', '/api/dj/dossiers', '/api/dj/settings', '/api/dj/cues', '/api/dj/sources', '/api/dj/priors'].includes(path) || path.startsWith('/api/dj/sources/pack/') ? handleDj(request, response, path, url) : Promise.resolve(plain(response, 404, 'Not found')))
+      ? (['/api/dj/ingest', '/api/dj/events', '/api/dj/status', '/api/dj/wanted', '/api/dj/rating', '/api/dj/ratings', '/api/dj/dossier', '/api/dj/dossiers', '/api/dj/settings', '/api/dj/cues', '/api/dj/sources', '/api/dj/priors', '/api/dj/pins', '/api/dj/ab'].includes(path) || path.startsWith('/api/dj/sources/pack/') ? handleDj(request, response, path, url) : Promise.resolve(plain(response, 404, 'Not found')))
       : isPhoneHost(request.headers.host, allowHosts)
         ? handlePhone(request, response, path)
         : Promise.resolve(plain(response, 400, 'Invalid host'));

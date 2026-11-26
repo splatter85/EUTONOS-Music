@@ -2,7 +2,8 @@
  * `npm run transitions:priors`: rebuild, show or delete the learner's prior snapshot (`em.transition-prior.v1`,
  * engine increment 6) in `local/transition-priors/priors.json`.
  *
- *   (no flag)  rebuild from local/transition-ratings/ratings.jsonl (deterministic: same ratings, same bytes)
+ *   (no flag)  rebuild from local/transition-ratings/ratings.jsonl plus any EMF-S23 blind A/B choices in
+ *              local/transition-ab/choices.jsonl (deterministic: same inputs, same bytes)
  *   --show     print the stored snapshot's hash and arm summary without writing
  *   --delete   delete the snapshot; the engine returns to its defaults until the next rebuild
  *   --root DIR use DIR instead of the repository root (tests)
@@ -14,6 +15,7 @@ import {fileURLToPath} from 'node:url';
 import {armSummaries, DEFAULT_PRIOR_HASH} from '../web/engine-learning.js';
 import {defaultFeedbackRoot, FeedbackFile} from './transition-feedback-file.js';
 import {TransitionPriorsFile} from './transition-priors-file.js';
+import {AbChoiceFile} from './ab-choice-file.js';
 
 export async function runPriors(args: readonly string[], out: (line: string) => void = line => console.log(line)): Promise<number> {
   let root = defaultFeedbackRoot, action: 'rebuild' | 'show' | 'delete' = 'rebuild';
@@ -37,8 +39,10 @@ export async function runPriors(args: readonly string[], out: (line: string) => 
     return 0;
   }
   const stored = await new FeedbackFile(root).read();
-  const {snapshot, bytes} = await priors.rebuild(stored.entries);
-  out(`Rebuilt the prior snapshot ${snapshot.hash} from ${snapshot.source.ratings} rated plans (${stored.skipped} unreadable line(s) skipped, ${snapshot.source.skipped} cut plan(s) ignored); ${bytes} bytes.`);
+  const ab = await new AbChoiceFile(root).read();
+  const {snapshot, bytes} = await priors.rebuild(stored.entries, ab.entries);
+  out(`Rebuilt the prior snapshot ${snapshot.hash} from ${snapshot.source.ratings} rated plans (${stored.skipped} unreadable line(s) skipped, ${snapshot.source.skipped} cut plan(s) ignored)`
+    + `${snapshot.source.ab ? ` and ${snapshot.source.ab} blind A/B choice(s) (${snapshot.source.abWeights})` : ''}; ${bytes} bytes.`);
   return 0;
 }
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

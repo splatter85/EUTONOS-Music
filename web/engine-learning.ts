@@ -187,7 +187,9 @@ export interface PriorSnapshot {
   readonly mapping: typeof RATING_VALUE_MAP.version;
   readonly values: Readonly<Record<string, number>>;
   /** Rated plans used, plans skipped (cuts), unrated handovers seen (exposure only) and the newest rating time. */
-  readonly source: {readonly ratings: number; readonly skipped: number; readonly handovers: number; readonly lastAt: string | null};
+  readonly source: {readonly ratings: number; readonly skipped: number; readonly handovers: number; readonly lastAt: string | null;
+    /** EMF-S23: decisive blind A/B choices used (present only when at least one was), and their weights version. */
+    readonly ab?: number; readonly abWeights?: typeof AB_WEIGHTS.version};
   readonly global: Stat;
   readonly parents: Readonly<Record<string, Stat>>;
   readonly arms: Readonly<Record<string, ArmStats>>;
@@ -223,11 +225,36 @@ const frozenStats = (m: Map<string, {n: number; s: number}>, limit = Infinity): 
   return Object.fromEntries(kept.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([k, x]) => [k, {n: x.n, s: r6(x.s)}]));
 };
 
+/**
+ * EMF-S23: how one blind A/B choice enters the priors (`ab-weights@1`). A decisive choice is one pairwise preference: each
+ * arm only the winner has gets one observation at `winner`, each arm only the loser has gets one at `loser`; arms both
+ * candidates share are skipped (the choice says nothing about them). "No preference" adds nothing. A/B observations feed
+ * the arm, band, context and parent statistics but never the global mean, the tags or the calibration examples, and the
+ * learned term they move is still clamped by LEARNING_POLICY.bound (20%) with the same shrinkage and explore cap, so an
+ * A/B choice can never weigh more than one rating of the same arm. Engineering starting values; nothing here was heard.
+ */
+export const AB_WEIGHTS = Object.freeze({version: 'ab-weights@1' as const, winner: 0.75, loser: 0.25});
+/** Minimal view of a stored A/B choice (web/ab-protocol.ts em.ab-choice.v1), read structurally. */
+export interface AbCandidateLike {
+  readonly key: string; readonly recipe: string; readonly overlapBars: number | null; readonly tempo: string;
+  readonly exitSection: string | null; readonly entrySection: string | null;
+}
+export interface AbChoiceLike {
+  readonly id: string; readonly band: string | null; readonly winner: string | null;
+  readonly candidates: readonly [AbCandidateLike, AbCandidateLike];
+}
+/** Arms of one A/B candidate (same mapping as a pair-search candidate). */
+export function descriptorOfAbCandidate(c: AbCandidateLike, band: string | null): ArmDescriptor {
+  return descriptorOfCandidate({spec: {recipe: c.recipe, overlapBars: c.overlapBars, tempo: {strategy: c.tempo},
+    exit: {section: c.exitSection}, entry: {section: c.entrySection}}}, band);
+}
 export interface BuildInput {
   /** Ratings (em.transition-feedback.v1); the latest rating per plan counts. */
   readonly ratings: readonly TransitionFeedback[];
   /** Optional plan records of handovers (rated or not) for exposure counts only; never values. */
   readonly handovers?: readonly TransitionPlanRecord[];
+  /** EMF-S23: optional blind A/B choices (one per id), weighted by AB_WEIGHTS. Absent or empty leaves the snapshot unchanged. */
+  readonly abChoices?: readonly AbChoiceLike[];
 }
 /** Deterministic: the same ratings (in any order) give the same snapshot, byte for byte. */
 export function buildPriorSnapshot(input: BuildInput): PriorSnapshot {
@@ -259,6 +286,28 @@ export function buildPriorSnapshot(input: BuildInput): PriorSnapshot {
       if (label) calibration.push({planId: entry.planId, tag, label, family: d.key.slice(0, 64), measured: entry.measured?.status ?? null, device: entry.device});
     }
   }
+  let ab = 0;
+  const abSeen = new Set<string>();
+  for (const choice of [...(input.abChoices ?? [])].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)) {
+    if (abSeen.has(choice.id)) continue;
+    abSeen.add(choice.id);
+    const [first, second] = choice.candidates;
+    if (choice.winner === null || first.key === second.key || (choice.winner !== first.key && choice.winner !== second.key)) continue;
+    const [won, lost] = choice.winner === first.key ? [first, second] : [second, first];
+    if (isCutKey(won.recipe) || isCutKey(lost.recipe)) continue;
+    const dw = descriptorOfAbCandidate(won, choice.band), dl = descriptorOfAbCandidate(lost, choice.band);
+    const wArms = armKeys(dw), lArms = armKeys(dl);
+    const credit = (d: ArmDescriptor, arm: string, v: number): void => {
+      add(parents, parentOf(arm), v); add(all, arm, v);
+      if (d.context.band) { const m = bands.get(arm) ?? new Map(); add(m, d.context.band, v); bands.set(arm, m); }
+      const ctxKey = contextKeyOf(d.context);
+      if (ctxKey) { const m = contexts.get(arm) ?? new Map(); add(m, ctxKey, v); contexts.set(arm, m); }
+    };
+    let moved = false;
+    for (const arm of wArms) if (!lArms.includes(arm)) { credit(dw, arm, AB_WEIGHTS.winner); moved = true; }
+    for (const arm of lArms) if (!wArms.includes(arm)) { credit(dl, arm, AB_WEIGHTS.loser); moved = true; }
+    if (moved) ab++;
+  }
   const exposure = new Map<string, number>();
   let handovers = 0;
   const seen = new Set<string>();
@@ -277,7 +326,7 @@ export function buildPriorSnapshot(input: BuildInput): PriorSnapshot {
   }
   calibration.sort((a, b) => a.planId < b.planId ? -1 : a.planId > b.planId ? 1 : a.tag < b.tag ? -1 : a.tag > b.tag ? 1 : 0);
   const body: Omit<PriorSnapshot, 'hash'> = {version: PRIOR_SNAPSHOT_VERSION, policy: LEARNING_POLICY.version, mapping: RATING_VALUE_MAP.version,
-    values: {...RATING_VALUE_MAP.values}, source: {ratings, skipped, handovers, lastAt}, global: {n: gn, s: r6(gs)},
+    values: {...RATING_VALUE_MAP.values}, source: {ratings, skipped, handovers, lastAt, ...(ab > 0 ? {ab, abWeights: AB_WEIGHTS.version} : {})}, global: {n: gn, s: r6(gs)},
     parents: frozenStats(parents), arms, exposure: Object.fromEntries([...exposure.entries()].sort(([a], [b]) => a < b ? -1 : 1)),
     tags, calibration: calibration.slice(0, LEARNING_POLICY.maxCalibration)};
   return {...body, hash: hashOf(canonical(body))};
@@ -304,6 +353,8 @@ export function parsePriorSnapshot(value: unknown): PriorSnapshot {
   const src = value.source;
   if (!isRec(src) || !Number.isSafeInteger(src.ratings) || !Number.isSafeInteger(src.skipped) || !Number.isSafeInteger(src.handovers) ||
     !(src.lastAt === null || typeof src.lastAt === 'string')) return bad('source');
+  if ((src.ab === undefined) !== (src.abWeights === undefined) || (src.ab !== undefined && !(Number.isSafeInteger(src.ab) && (src.ab as number) > 0))
+    || (src.abWeights !== undefined && src.abWeights !== AB_WEIGHTS.version)) return bad('source (A/B)');
   if (!isStat(value.global) || !statMap(value.parents)) return bad('stats');
   if (!isRec(value.arms) || !Object.values(value.arms).every(a => isRec(a) && isStat(a.all) && statMap(a.band) && statMap(a.context))) return bad('arms');
   if (!isRec(value.exposure) || !Object.values(value.exposure).every(x => Number.isSafeInteger(x))) return bad('exposure');

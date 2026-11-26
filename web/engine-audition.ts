@@ -77,12 +77,19 @@ export function makeAuditionPair(from: AuditionSong, to: AuditionSong): Audition
   check(!from.recording.processed && !to.recording.processed, 'An audition uses the native songs, never a processed render.');
   const rate = from.recording.buffer.sampleRate;
   check(to.recording.buffer.sampleRate === rate, 'An audition needs both songs at one sample rate.');
-  const side = (song: AuditionSong) => ({...song, grid: setBarGrid(song.asset, song.analysis, rate),
-    dossier: buildSongDossier(song.analysis, {identity: identityOfAsset(song.asset), channels: song.asset.file.channels === 1 ? 1 : 2,
-      analysisMs: 0, at: AUDITION_DOSSIER_AT})});
-  const a = side(from), b = side(to);
-  const earliestFrame = Math.max(downbeatAt(a.grid, AUDITION_LIMITS.minExitBar), Math.round(from.recording.buffer.length * AUDITION_LIMITS.exitFromFraction));
+  const a = {...from, ...auditionSide(from, rate)}, b = {...to, ...auditionSide(to, rate)};
+  const earliestFrame = auditionEarliestFrame(a.grid, from.recording.buffer.length);
   return {version: ENGINE_AUDITION_VERSION, from: a, to: b, sampleRate: rate, earliestFrame};
+}
+/** Grid and dossier of one song for offline use (audition, EMF-S23 queue suggestion); deterministic. */
+export function auditionSide(song: Pick<AuditionSong, 'asset' | 'analysis'>, rate: number): {readonly grid: SetBarGrid; readonly dossier: SongDossier} {
+  return {grid: setBarGrid(song.asset, song.analysis, rate),
+    dossier: buildSongDossier(song.analysis, {identity: identityOfAsset(song.asset), channels: song.asset.file.channels === 1 ? 1 : 2,
+      analysisMs: 0, at: AUDITION_DOSSIER_AT})};
+}
+/** Exit floor of an offline pair: the second half of A, and at least AUDITION_LIMITS.minExitBar bars in. */
+export function auditionEarliestFrame(grid: SetBarGrid, frames: number): number {
+  return Math.max(downbeatAt(grid, AUDITION_LIMITS.minExitBar), Math.round(frames * AUDITION_LIMITS.exitFromFraction));
 }
 
 export interface AuditionClaims extends RecipeClaims {

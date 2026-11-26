@@ -32,6 +32,9 @@ import {PhoneAutoStart, PhoneStream, relayFromLocation, takeRelayToken} from './
 import {SetDeckControls} from './deck-controls.js';
 import {PerformControls} from './perform-controls.js';
 import {HotCueStore} from './hot-cue-store.js';
+import {TransitionPinStore, type PinSaveOutcome} from './transition-pins-store.js';
+import {AbChoiceStore, type AbSaveOutcome} from './ab-choice-store.js';
+import {QueueReorderPanel} from './queue-reorder-panel.js';
 import {dossierGridHint} from './transport-map.js';
 import {identityOfAsset} from './song-dossier.js';
 import {PersistentSetAnalysisCache} from './set-analysis-cache.js';
@@ -446,6 +449,7 @@ function renderDj(): void {
     const upcoming = (control?.queue ?? []).flatMap(q => loaded?.pack.assets.filter(a => a.id === q.trackId) ?? []);
     setDeckControls?.render(upcoming);
     performControls?.render();
+    reorderPanel?.render();
   }
 }
 
@@ -464,6 +468,12 @@ let lastCompleted: CompletedTransition | null = null;
 let feedbackStore: FeedbackStore | null = null;
 /** Engine increment 6: the learner's prior snapshot, read from the PC file through the relay (defaults without one). */
 let priorsStore: PriorsStore | null = null;
+/** EMF-S23: pinned handovers (PC file through the relay), blind A/B choices and the queue reorder suggestion. */
+let pinStore: TransitionPinStore | null = null;
+let abStore: AbChoiceStore | null = null;
+let reorderPanel: QueueReorderPanel | null = null;
+const pinWording = (o: PinSaveOutcome): string => o === 'saved' ? 'Saved on the PC.' : o === 'queued' ? 'Saved here; the PC copy follows when the relay answers.' : 'Saved in this browser only (no relay).';
+const abWording = (o: AbSaveOutcome): string => o === 'saved' ? 'Choice saved on the PC; learning was updated.' : o === 'queued' ? 'Choice kept here; it is sent when the relay answers.' : 'Choice kept in this browser only (no relay).';
 /** DJ booth settings (set page only): the store holds them, the card edits them, `applySettings` hands them to the player. */
 let settingsStore: DjSettingsStore | null = null;
 let settingsCard: SettingsCard | null = null;
@@ -746,7 +756,7 @@ function applySettings(): void {
   if (pairSearchSelect && pairSearchSelect.value !== effective.pairSearch) pairSearchSelect.value = effective.pairSearch;
   if (exploreBox && exploreBox.checked !== effective.explore.enabled) exploreBox.checked = effective.explore.enabled;
   if (!djPlayer) return;
-  try { djPlayer.setDjSettings(settings, urlPairSearch); djPlayer.setTransitionPriors(priorsStore?.get() ?? null); applyExplore(); }
+  try { djPlayer.setDjSettings(settings, urlPairSearch); djPlayer.setTransitionPriors(priorsStore?.get() ?? null); djPlayer.setTransitionPins(pinStore?.lookup ?? null); applyExplore(); }
   catch (error) { djError.textContent = error instanceof Error ? error.message : String(error); }
 }
 function patchSettings(patch: Record<string, unknown>): void {
@@ -880,6 +890,14 @@ if (isSet) {
     send: action => send({type: 'perform', action}),
     dossierGrid: async asset => dossierGridHint(await dossiers?.store.lookup(identityOfAsset(asset)).catch(() => null) ?? null)});
   $('set-perform').hidden = false;
+  // EMF-S23: pins (PC file through the relay, newest change per pair wins) and blind A/B choices (append-only on the PC).
+  pinStore = new TransitionPinStore({endpoint: phoneToken ? `${phoneRelay}/api/dj/pins` : null, token: phoneToken, onChange: () => { applySettings(); }});
+  void pinStore.sync();
+  setInterval(() => { if (!document.hidden) void pinStore?.tick(); }, 5000);
+  abStore = new AbChoiceStore({endpoint: phoneToken ? `${phoneRelay}/api/dj/ab` : null, token: phoneToken, onSaved: () => { void priorsStore?.refresh(); }});
+  void abStore.flush();
+  setInterval(() => { void abStore?.tick(); }, 15_000);
+  const pins = pinStore, abChoices = abStore;
   // Engine increment 8: audition panel. Reads the set and the booth settings; rates through the same feedback store.
   auditionPanel = new AuditionPanel({host: $('set-audition-card'), loaded: () => loaded, cache: setAnalyses!, runtime: browserMixPreparation,
     precheck: browserMixPrecheck, liveBusy: djActive,
@@ -892,7 +910,31 @@ if (isSet) {
     claimOutput: async () => { await takeOver('audition'); await acquireOwnership(); },
     outputReleased: () => { if (!djActive() && !samplerActive() && !previewing) releaseOwnership(); },
     rate: entry => store.rate(entry).then(outcome => { void priorsStore?.refresh(); return savedWording(outcome); }),
-    volume: () => muted ? 0 : Number(volume.value), titleOf});
+    volume: () => muted ? 0 : Number(volume.value), titleOf,
+    pins: {get: (a, b) => pins.get(a, b), pin: (a, b, spec, rate) => pins.pin(a, b, spec, rate).then(pinWording),
+      unpin: (a, b) => pins.unpin(a, b).then(pinWording)},
+    recordAb: record => abChoices.record(record).then(abWording)});
+  // EMF-S23: queue reorder suggestion (read only until the owner presses Apply; Apply uses the manual reorder path).
+  reorderPanel = new QueueReorderPanel({host: $('set-reorder-card'), loaded: () => loaded, cache: setAnalyses!, runtime: browserMixPreparation,
+    sampleRate: () => djPlayer?.snapshot().sampleRate ?? 48_000,
+    booth: () => { const settings = settingsStore?.get(); return settings ? transitionSettingsOf(resolveDjSettings(settings, urlPairSearch)) : null; },
+    state: () => {
+      const snap = dj?.snapshot();
+      if (!snap) return {queue: [], playingId: null, headFixed: false, hold: false};
+      const transition = snap.player.transition as string | null;
+      return {queue: snap.control.queue, playingId: snap.player.now.at(-1) ?? null, hold: snap.control.requested.hold,
+        headFixed: !!dj?.nextArmed || snap.pending !== null || transition === 'scheduled' || transition === 'mixing' || snap.player.mix?.phase === 'preparing'};
+    },
+    apply: async (steps, expected) => {
+      for (const step of steps) {
+        if (!dj || dj.snapshot().control.requested.hold) return 'Stopped: Hold was turned on; the rest of the queue was left as it is.';
+        await send({type: 'reorderQueue', queueCommandId: step.queueCommandId, toIndex: step.toIndex});
+      }
+      const now = dj?.snapshot().control.queue.map(e => e.commandId) ?? [];
+      return now.join('|') === expected.join('|') ? `Applied: ${steps.length} move${steps.length === 1 ? '' : 's'} through the normal queue controls.`
+        : 'Partly applied: the queue changed meanwhile. Check the queue.';
+    },
+    titleOf});
 }
 function runPhoneCommand(command: PhoneCommand): string {
   renderDj();
