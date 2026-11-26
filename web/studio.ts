@@ -1,3 +1,5 @@
+import {installMcMonitor} from './mc-monitor.js';
+import {PageLibrary, PlaybackHistory, mountLibraryPanel, restorePagePreferences} from './page-library.js';
 /**
  * EUTONOS Studio: one page with Produce, DJ Booth and Library tabs over the existing
  * engines. It adds no new audio path: the DJ is the S03/S05 DeterministicDj, the pattern
@@ -1139,13 +1141,14 @@ function renderSampler(): void {
 }
 
 // ---------- library ----------
-let library: MusicLibrary | null = null;
+const pageLibrary = new PageLibrary();
+let historyPanel: ReturnType<typeof mountLibraryPanel> | null = null;
+const djHistory = new PlaybackHistory(pageLibrary, error => historyPanel?.error(error));
+const samplerHistory = new PlaybackHistory(pageLibrary, error => historyPanel?.error(error));
+let preferencesTouched = false;
 let librarySnapshot: MusicLibrarySnapshot | null = null;
 const libError = $('lib-error');
-async function getLibrary(): Promise<MusicLibrary> {
-  if (!library) library = new MusicLibrary(await IndexedDbLibraryStorage.open());
-  return library;
-}
+async function getLibrary(): Promise<MusicLibrary> { return pageLibrary.library(); }
 const safeId = (raw: string): string => raw.toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^[^a-z0-9]+/, '').slice(0, 96);
 async function saveVibe(): Promise<void> {
   if (!loaded || !plan) return;
@@ -1392,6 +1395,9 @@ document.addEventListener('visibilitychange', () => {
   auditionPanel?.stop();
 });
 window.addEventListener('pagehide', () => {
+  djHistory.observe(loaded?.pack ?? null, dj?.snapshot().player ?? null);
+  samplerHistory.observe(loaded?.pack ?? null, sampler?.snapshot() ?? null, activePlan ? [activePlan] : []);
+  djHistory.finish(); samplerHistory.finish();
   phoneAuto?.end();
   phoneStream?.stop();
   const a = dj, b = sampler; dj = null; djPlayer = null; sampler = null;
@@ -1400,6 +1406,8 @@ window.addEventListener('pagehide', () => {
   stopPreview(); releaseOwnership();
 });
 function tick(): void {
+  djHistory.observe(loaded?.pack ?? null, dj?.snapshot().player ?? null);
+  samplerHistory.observe(loaded?.pack ?? null, sampler?.snapshot() ?? null, activePlan ? [activePlan] : []);
   renderTop();
   if (isSet) { runAuto(); runPerformer(); }
   if (currentTab === 'dj') renderDj();
@@ -1407,6 +1415,18 @@ function tick(): void {
   const idle = (s: string | undefined) => !s || ['idle', 'ended', 'closed'].includes(s);
   if (ownership && !previewing && !auditionPanel?.ownsOutput && idle(dj?.snapshot().player.state) && idle(sampler?.snapshot().state)) releaseOwnership();
 }
+historyPanel = mountLibraryPanel($('panel-library'), pageLibrary, {pack: () => loaded?.pack ?? null});
+volume.addEventListener('input', () => { preferencesTouched = true; });
+function saveMasterPreferences(): void {
+  preferencesTouched = true;
+  void pageLibrary.preferences({volume: Number(volume.value), muted}).catch(error => historyPanel?.error(error));
+}
+volume.addEventListener('change', saveMasterPreferences);
+muteButton.addEventListener('click', saveMasterPreferences);
+void restorePagePreferences(pageLibrary, () => !preferencesTouched && !dj && !sampler && !previewing,
+  value => { volume.value = String(value.volume); muted = value.muted; renderTop(); },
+  error => historyPanel?.error(error));
+tabs.library.addEventListener('click', () => { void historyPanel?.refresh(); });
 function frame(): void { tick(); requestAnimationFrame(frame); }
 // Some embedded or occluded windows stop animation frames; keep the clock reconciling anyway.
 setInterval(tick, 250);
@@ -1480,3 +1500,16 @@ async function initialize(): Promise<void> {
 }
 void initialize();
 requestAnimationFrame(frame);
+
+// S12 observes this exact page/controller; manual commands stay in the existing UI.
+installMcMonitor(() => {
+  const snapshot = dj?.snapshot();
+  return {
+    ready: loaded !== null,
+    requested: snapshot ? {state: snapshot.control.requested.state,
+      genre: snapshot.control.requested.genreId, hold: snapshot.control.requested.hold} : null,
+    planned: snapshot?.control.planned?.source.id ?? null,
+    renderer: snapshot ? {state: snapshot.player.state, context: snapshot.player.contextState,
+      source: snapshot.control.audible?.source?.id ?? null} : null,
+  };
+});

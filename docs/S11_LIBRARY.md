@@ -1,6 +1,25 @@
 # S11 — local library, saved recipes and breadth studies
 
 Document ID: `EM-D027`  
+
+## Page integration and observed playback history
+
+The DJ, sampler and Studio now share the existing IndexedDB library. The sampler can save an exact selected pattern and open it stopped; Studio retains its existing pattern controls. Every page offers recent renderer observations, and explicit volume/mute changes persist across reloads. A late initial preference read cannot overwrite a newer local gesture or create audio.
+
+New writes use `em.music-library.v2`. Version 1 snapshots remain readable without a write, and upgrade only as part of a successful requested mutation. Recipe history keeps its exact replay contract; recording history pins the catalogue digest, recording identity/revision and media digest. Unknown, malformed or future stored data is preserved and reported, never reset. Older v1-only application builds will refuse a v2 snapshot; reverting application code does not downgrade or erase the store.
+
+`web/page-library.ts` observes actual renderer voices on the existing audio clock. A prepared, loading, suspended or future scheduled source is not a start. Pause/resume retains one playback identity. Natural end, explicit stop, source replacement and generation changes close observed plays. A browser crash or a missed interval cannot be reconstructed: unload writes are best effort and no unobserved terminal event is invented.
+
+Writes run asynchronously off the renderer deadline, with at most 64 pending observations and three bounded compare-and-swap attempts. Errors stay in the library panel and do not control transport. The existing 16-pack, 64-vibe, 256-history and 2 MiB snapshot limits remain. History shows its retention count. Catalogue capacity is explicit; there is no automatic deletion of a saved pack to make room.
+
+Recency advice still concerns recipes; recording observations do not become recipe votes. Existing directed coverage reports remain metadata diagnostics, not authority to schedule a transition.
+
+The normal browser gate now also runs `page-library-browser-check`: actual sampler save/reload/stopped restore with no AudioContext, actual pause/resume/stop history, recording identity in the legacy DJ, shared Studio history, a 390px viewport, and preserved invalid storage while transport remains available. The report is in ignored `artifacts/page-library-browser/report.json`.
+
+## Historical first and breadth increments
+
+The following records the earlier increments and their original narrower boundary. The page integration above supersedes their statements that pages/history were unwired.
+
 Scope: first increment of `EMF-S11` / `campaign-emf-001`, plus its separately assigned S22 / EMF-S11 items 3–4 breadth work. The [campaign](campaigns/EMF_INITIAL_INFRASTRUCTURE.md) owns status; the [historical first-increment handoff](handoffs/EMF-S11-HANDOFF.md) remains an as-of record.
 
 The first increment added a local versioned **music library**, exact recipe replay, renderer-observation history and three original recipe studies. S22 adds five more original declarative rhythm studies, a specific S05/S09 hybrid refusal for all studies, EMF12 recency advice and an EMF13 transition-graph coverage report. **No page wiring or playback-history capture was added.** No sample was heard or granted listening approval.

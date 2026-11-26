@@ -221,3 +221,13 @@ button[aria-pressed="true"] { border-color: #eda58c; color: #eda58c; }
 
 .gesture-gate:not([hidden]) { position: fixed; inset: 0; z-index: 50; display: grid; place-content: center; gap: 16px; padding: 24px; text-align: center; background: rgba(8, 10, 14, 0.92); color: #fff; }
 .gesture-gate-button { font: inherit; font-size: 1.4rem; padding: 18px 28px; border-radius: 14px; border: 2px solid #fbbf24; background: #fbbf24; color: #201700; cursor: pointer; }
+
+/* S11: bounded history and saved-pattern controls fit a narrow viewport. */
+.library-history { min-width: 0; overflow-wrap: anywhere; }
+.library-history .transport { display: flex; flex-wrap: wrap; gap: 8px; }
+.library-history li { margin: 6px 0; overflow-wrap: anywhere; }
+.library-history li button { margin-left: 8px; }
+.library-history .error-message:empty { display: none; }
+
+.library-history button { background: #1d2936; color: inherit; border: 1px solid var(--line, #46566b); border-radius: 8px; padding: 8px 12px; cursor: pointer; }
+.library-history button:disabled { opacity: .45; cursor: default; }

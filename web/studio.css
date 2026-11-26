@@ -285,3 +285,13 @@ main { flex: 1; padding: 16px 18px; width: 100%; max-width: 1400px; margin: 0 au
 .reorder-totals { margin: 6px 0 0; font-size: 13px; overflow-wrap: anywhere; }
 .reorder-list { margin: 6px 0 0; padding-left: 22px; font-size: 13px; overflow-wrap: anywhere; }
 .reorder-moved { font-weight: 600; }
+
+/* S11: bounded history and saved-pattern controls fit a narrow viewport. */
+.library-history { min-width: 0; overflow-wrap: anywhere; }
+.library-history .transport { display: flex; flex-wrap: wrap; gap: 8px; }
+.library-history li { margin: 6px 0; overflow-wrap: anywhere; }
+.library-history li button { margin-left: 8px; }
+.library-history .error-message:empty { display: none; }
+
+.library-history button { background: #1d2936; color: inherit; border: 1px solid var(--line, #46566b); border-radius: 8px; padding: 8px 12px; cursor: pointer; }
+.library-history button:disabled { opacity: .45; cursor: default; }

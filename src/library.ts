@@ -1,15 +1,16 @@
 /**
  * Bounded local metadata, saved recipes and renderer-observation history.
  * No media bytes, transport, command receipts or executable schedules are restored.
- * Import this module directly; it is deliberately outside the S09 demo dependency graph.
+ * Browser pages import this directly; filesystem storage remains a separate adapter.
  */
 import {validatePackManifest} from './pack.js';
-import type {AudioPack} from './pack-types.js';
+import type {AudioPack, VersionRef} from './pack-types.js';
 import {resolveRecipeReplay, validateRecipeReplay, type RecipeReplay} from './recipe-library.js';
 import {boundedPayload, canonicalJson, digestJson, freeze, hash, identifier, integer, LibraryError,
-  object, requireLibrary, sameRef, text} from './library-codec.js';
+  object, requireLibrary, sameRef, text, versionRef} from './library-codec.js';
 
-export const LIBRARY_VERSION = 'em.music-library.v1' as const;
+export const LIBRARY_VERSION = 'em.music-library.v2' as const;
+const LEGACY_LIBRARY_VERSION = 'em.music-library.v1';
 export const LIBRARY_LIMITS = Object.freeze({catalogue: 16, vibes: 64, history: 256});
 /** CAS compares the entire previously validated payload, including null for an absent store.
  * Pre-commit failures preserve prior bytes. After any storage error, re-read to reconcile.
@@ -42,13 +43,23 @@ export interface PlaybackObservation {
   readonly at_frame: number;
   readonly replay: RecipeReplay;
 }
+export interface RecordingReference {
+  readonly pack: VersionRef;
+  readonly pack_sha256: string;
+  readonly asset: VersionRef;
+  readonly asset_sha256: string;
+}
+export interface RecordingObservation extends Omit<PlaybackObservation, 'replay'> {
+  readonly recording: RecordingReference;
+}
+export type LibraryPlaybackObservation = PlaybackObservation | RecordingObservation;
 export interface MusicLibrarySnapshot {
   readonly schema_version: typeof LIBRARY_VERSION;
   readonly revision: number;
   readonly catalogue: readonly CatalogueEntry[];
   readonly vibes: readonly SavedVibe[];
   readonly preferences: LibraryPreferences;
-  readonly history: readonly PlaybackObservation[];
+  readonly history: readonly LibraryPlaybackObservation[];
   readonly dropped_history: number;
 }
 function array(value: unknown, limit: number): unknown[] {
@@ -69,15 +80,30 @@ function savedVibe(input: unknown): SavedVibe {
   const item = object(input, ['id', 'label', 'replay']);
   return {id: identifier(item.id), label: text(item.label), replay: validateRecipeReplay(item.replay)};
 }
-function observation(input: unknown): PlaybackObservation {
-  const item = object(input, ['id', 'playback_id', 'observed_at', 'kind', 'engine_generation', 'at_frame', 'replay']);
+function recordingReference(input: unknown): RecordingReference {
+  const value = object(input, ['pack', 'pack_sha256', 'asset', 'asset_sha256']);
+  return {pack: versionRef(value.pack), pack_sha256: hash(value.pack_sha256),
+    asset: versionRef(value.asset), asset_sha256: hash(value.asset_sha256)};
+}
+function observation(input: unknown): LibraryPlaybackObservation {
+  const recorded = typeof input === 'object' && input !== null && Object.hasOwn(input, 'recording');
+  const item = object(input, ['id', 'playback_id', 'observed_at', 'kind', 'engine_generation', 'at_frame',
+    recorded ? 'recording' : 'replay']);
   const when = text(item.observed_at, 24), parsed = Date.parse(when);
   requireLibrary(Number.isFinite(parsed) && new Date(parsed).toISOString() === when, 'use canonical UTC observation time');
   requireLibrary(item.kind === 'started' || item.kind === 'ended' || item.kind === 'stopped',
     'history accepts renderer observations, not accepted or scheduled requests');
-  return {id: identifier(item.id), playback_id: identifier(item.playback_id), observed_at: when,
-    kind: item.kind, engine_generation: integer(item.engine_generation), at_frame: integer(item.at_frame),
-    replay: validateRecipeReplay(item.replay)};
+  const common: Omit<PlaybackObservation, 'replay'> = {id: identifier(item.id), playback_id: identifier(item.playback_id), observed_at: when,
+    kind: item.kind, engine_generation: integer(item.engine_generation), at_frame: integer(item.at_frame)};
+  return recorded ? {...common, recording: recordingReference(item.recording)} :
+    {...common, replay: validateRecipeReplay(item.replay)};
+}
+function checkRecordingReference(ref: RecordingReference, catalogue: readonly CatalogueEntry[]): void {
+  const entry = catalogue.find(item => sameRef(item.pack, ref.pack) && item.sha256 === ref.pack_sha256);
+  requireLibrary(entry, 'recording references an absent exact catalogue revision', 'unavailable');
+  const asset = entry.pack.assets.find(item => sameRef(item, ref.asset));
+  requireLibrary(asset?.source_kind === 'recording' && asset.file.sha256 === ref.asset_sha256,
+    'recording identity or media hash is absent', 'unavailable');
 }
 function checkReplayReference(replay: RecipeReplay, catalogue: readonly CatalogueEntry[]): void {
   const entry = catalogue.find(item => sameRef(item.pack, replay.pack) && item.sha256 === replay.pack_sha256);
@@ -90,7 +116,9 @@ function checkReplayReference(replay: RecipeReplay, catalogue: readonly Catalogu
 export async function validateLibrarySnapshot(input: unknown): Promise<MusicLibrarySnapshot> {
   boundedPayload(canonicalJson(input));
   const item = object(input, ['schema_version', 'revision', 'catalogue', 'vibes', 'preferences', 'history', 'dropped_history']);
-  requireLibrary(item.schema_version === LIBRARY_VERSION, 'unsupported library schema; retain original data', 'version');
+  const legacy = item.schema_version === LEGACY_LIBRARY_VERSION;
+  requireLibrary(legacy || item.schema_version === LIBRARY_VERSION,
+    'unsupported library schema; retain original data', 'version');
   const catalogue: CatalogueEntry[] = [];
   for (const raw of array(item.catalogue, LIBRARY_LIMITS.catalogue)) {
     const entry = object(raw, ['pack', 'sha256']);
@@ -101,9 +129,15 @@ export async function validateLibrarySnapshot(input: unknown): Promise<MusicLibr
   unique(catalogue.map(entry => entry.pack.id + '@' + entry.pack.revision));
   const vibes = array(item.vibes, LIBRARY_LIMITS.vibes).map(savedVibe);
   const history = array(item.history, LIBRARY_LIMITS.history).map(observation);
+  requireLibrary(!legacy || history.every(event => 'replay' in event),
+    'v1 history supports recipe observations only; retain original data', 'version');
   unique(vibes.map(vibe => vibe.id));
   unique(history.map(event => event.id));
-  for (const value of [...vibes, ...history]) checkReplayReference(value.replay, catalogue);
+  for (const value of vibes) checkReplayReference(value.replay, catalogue);
+  for (const event of history) {
+    if ('replay' in event) checkReplayReference(event.replay, catalogue);
+    else checkRecordingReference(event.recording, catalogue);
+  }
   return freeze({
     schema_version: LIBRARY_VERSION, revision: integer(item.revision), catalogue, vibes,
     preferences: preferences(item.preferences), history, dropped_history: integer(item.dropped_history),
@@ -159,7 +193,7 @@ export class MusicLibrary {
     return this.change(expectedRevision, current =>
       canonicalJson(next) === canonicalJson(current.preferences) ? null : {...current, preferences: next});
   }
-  async recordObservation(input: PlaybackObservation, expectedRevision: number): Promise<MusicLibrarySnapshot> {
+  async recordObservation(input: LibraryPlaybackObservation, expectedRevision: number): Promise<MusicLibrarySnapshot> {
     const event = observation(input);
     return this.change(expectedRevision, current => {
       const prior = current.history.find(item => item.id === event.id);

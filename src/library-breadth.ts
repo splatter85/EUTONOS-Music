@@ -2,7 +2,7 @@
  * EMF12/EMF13: pure library advice, never a transport command or audio approval.
  * History contains observed renderer starts, not DJ requests or listener evidence.
  */
-import type {MusicLibrarySnapshot, SavedVibe} from './library.js';
+import type {MusicLibrarySnapshot, SavedVibe, PlaybackObservation} from './library.js';
 import type {RecipeReference, VersionRef} from './pack-types.js';
 import {S11_ALL_RECIPE_FAMILIES} from './phrase-plan.js';
 
@@ -34,7 +34,7 @@ export function selectNextVibe(snapshot: MusicLibrarySnapshot, lookback = 8): Re
   if (snapshot.vibes.length === 0) return null;
   // Work on a filtered copy: history retains its storage order and remains immutable.
   // MusicLibrary validates canonical UTC timestamps before producing a snapshot.
-  const starts = snapshot.history.filter(entry => entry.kind === 'started')
+  const starts = snapshot.history.filter((entry): entry is PlaybackObservation => entry.kind === 'started' && 'replay' in entry)
     .sort((a, b) => Date.parse(b.observed_at) - Date.parse(a.observed_at) || compareText(a.id, b.id));
   const seenPlaybacks = new Set<string>(), recent: string[] = [];
   for (const entry of starts) {

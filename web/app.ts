@@ -1,3 +1,5 @@
+import {installMcMonitor} from './mc-monitor.js';
+import {PageLibrary, PlaybackHistory, mountLibraryPanel, restorePagePreferences} from './page-library.js';
 import {AudioGate} from './audio-gate.js';
 import {loadBrowserPack, type LoadedBrowserPack} from '../src/browser-pack.js';
 import {SmallPlayer} from '../src/player.js';
@@ -44,6 +46,15 @@ let pauseReason = '';
 let lastQueueKey = '';
 let lastResult: DjCommandResult | null = null;
 let failed = false;
+const pageLibrary = new PageLibrary();
+let libraryPanel: ReturnType<typeof mountLibraryPanel> | null = null;
+const playbackHistory = new PlaybackHistory(pageLibrary, error => libraryPanel?.error(error));
+let preferencesTouched = false, initialMuted = false;
+function savePreferences(): void {
+  preferencesTouched = true;
+  void pageLibrary.preferences({volume: Number(volume.value),
+    muted: dj?.snapshot().control.requested.muted ?? initialMuted}).catch(error => libraryPanel?.error(error));
+}
 
 function message(error: unknown): string { return error instanceof Error ? error.message : String(error); }
 function setText(id: string, value: string): void {
@@ -91,6 +102,7 @@ function getDj(): DeterministicDj {
     {handoff: handoffInput.value as DjHandoff,
       mix: {allowPitchShift: mixPitch.checked, returnToOriginalTempo: mixReturn.checked}});
   dj.setVolume(Number(volume.value));
+  if (initialMuted) void dj.request(makeRequest(dj, {type: 'transport', action: 'mute'}));
   return dj;
 }
 type Action = ControlRequest extends infer Request ? Request extends ControlRequest ? Omit<Request, 'schemaVersion' | 'commandId' | 'expectedRevision' | 'source'> : never : never;
@@ -101,6 +113,7 @@ async function request(action: Action): Promise<void> {
   errorBox.textContent = '';
   try {
     const controller = getDj();
+    playbackHistory.observe(loaded?.pack ?? null, controller.snapshot().player);
     const ownershipPromise = action.type === 'transport' && action.action === 'play' ? acquireOwnership() : undefined;
     let result = await controller.request(makeRequest(controller, action), ownershipPromise);
     if (action.type === 'transport' && result.receipt.status === 'rejected' && result.receipt.code === 'stale-revision') {
@@ -129,7 +142,7 @@ buttons['cancel-next'].addEventListener('click', () => { void request({type: 'ca
 buttons.hold.addEventListener('click', () => { void request({type: 'hold', enabled: !dj?.snapshot().control.requested.hold}); });
 buttons['apply-state'].addEventListener('click', () => { void request({type: 'setState', state: stateInput.value as MusicState}); });
 buttons['apply-genre'].addEventListener('click', () => { void request({type: 'requestGenre', genreId: genreInput.value.trim() || null}); });
-buttons.mute.addEventListener('click', () => { void request({type: 'transport', action: dj?.snapshot().control.requested.muted ? 'unmute' : 'mute'}); });
+buttons.mute.addEventListener('click', () => { void request({type: 'transport', action: (dj?.snapshot().control.requested.muted ?? initialMuted) ? 'unmute' : 'mute'}); });
 volume.addEventListener('input', () => { if (dj) dj.setVolume(Number(volume.value)); });
 handoffInput.addEventListener('change', () => { dj?.setHandoff(handoffInput.value as DjHandoff); render(); });
 for (const input of [mixPitch, mixReturn]) input.addEventListener('change', () => {
@@ -141,6 +154,7 @@ const bridgeStatus = {'lead-in': 'Bridge entering — A fades for one bar', brid
 
 function render(): void {
   const snapshot = dj?.snapshot();
+  playbackHistory.observe(loaded?.pack ?? null, snapshot?.player ?? null);
   const player = snapshot?.player;
   const control = snapshot?.control;
   const state = player?.state ?? 'idle';
@@ -157,8 +171,8 @@ function render(): void {
   buttons.play.disabled = !ready || (running && state !== 'paused');
   buttons.hold.setAttribute('aria-pressed', String(control?.requested.hold ?? false));
   buttons.hold.textContent = control?.requested.hold ? 'Hold: on' : 'Hold state & genre';
-  buttons.mute.setAttribute('aria-pressed', String(control?.requested.muted ?? false));
-  buttons.mute.textContent = control?.requested.muted ? 'Unmute' : 'Mute';
+  buttons.mute.setAttribute('aria-pressed', String(control?.requested.muted ?? initialMuted));
+  buttons.mute.textContent = (control?.requested.muted ?? initialMuted) ? 'Unmute' : 'Mute';
   setText('requested-target', `${control?.requested.state ?? 'explore'} · ${control?.requested.genreId ?? 'any genre'}${control?.requested.hold ? ' · held' : ''}`);
   setText('now-title', player?.now.length ? player.now.map(title).join(' + ') : 'Nothing playing');
   setText('now-detail', `${state}${player?.muted ? ' · muted' : ''} · ${seconds(player?.elapsedSeconds ?? 0)} / ${seconds(player?.durationSeconds ?? 0)}`);
@@ -275,6 +289,8 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 window.addEventListener('pagehide', () => {
+  playbackHistory.observe(loaded?.pack ?? null, dj?.snapshot().player ?? null);
+  playbackHistory.finish();
   phoneStream.stop();
   const previous = dj;
   dj = null;
@@ -311,6 +327,27 @@ async function initialize(): Promise<void> {
   }
   render();
 }
+libraryPanel = mountLibraryPanel(element('library-panel'), pageLibrary, {pack: () => loaded?.pack ?? null});
+volume.addEventListener('input', () => { preferencesTouched = true; });
+volume.addEventListener('change', savePreferences);
+buttons.mute.addEventListener('click', savePreferences);
+void restorePagePreferences(pageLibrary, () => !preferencesTouched && !dj,
+  value => { volume.value = String(value.volume); initialMuted = value.muted; render(); },
+  error => libraryPanel?.error(error));
+void libraryPanel.refresh();
 function frame(): void { render(); renderPhoneStream(); requestAnimationFrame(frame); }
 void initialize();
 requestAnimationFrame(frame);
+
+// S12 observes this exact page/controller; manual commands stay in the existing UI.
+installMcMonitor(() => {
+  const snapshot = dj?.snapshot();
+  return {
+    ready: loaded !== null,
+    requested: snapshot ? {state: snapshot.control.requested.state,
+      genre: snapshot.control.requested.genreId, hold: snapshot.control.requested.hold} : null,
+    planned: snapshot?.control.planned?.source.id ?? null,
+    renderer: snapshot ? {state: snapshot.player.state, context: snapshot.player.contextState,
+      source: snapshot.control.audible?.source?.id ?? null} : null,
+  };
+});

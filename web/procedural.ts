@@ -1,3 +1,4 @@
+import {PageLibrary, PlaybackHistory, mountLibraryPanel, restorePagePreferences} from './page-library.js';
 import {loadBrowserPack, type LoadedBrowserPack} from '../src/browser-pack.js';
 import {compilePhrase, type ProceduralPlan} from '../src/phrase-plan.js';
 import {SmallPlayer} from '../src/player.js';
@@ -26,6 +27,14 @@ let loaded: LoadedBrowserPack | null = null, player: SmallPlayer | null = null;
 let plan: ProceduralPlan | null = null, activePlan: ProceduralPlan | null = null;
 let ownership: Promise<void> | null = null, releaseLock: (() => void) | null = null;
 let leaseEpoch = 0, operation = 0, muted = false, pauseReason = '';
+const pageLibrary = new PageLibrary();
+let libraryPanel: ReturnType<typeof mountLibraryPanel> | null = null;
+const playbackHistory = new PlaybackHistory(pageLibrary, error => libraryPanel?.error(error));
+let preferencesTouched = false;
+function savePreferences(): void {
+  preferencesTouched = true;
+  void pageLibrary.preferences({volume: Number(volume.value), muted}).catch(error => libraryPanel?.error(error));
+}
 
 function setText(id: string, value: string): void {
   const target = element(id);
@@ -50,6 +59,7 @@ function acquireOwnership(): Promise<void> {
   return ownership;
 }
 function prepareSelection(): void {
+  ++operation;
   plan = null;
   setText('error', '');
   if (!loaded) return;
@@ -115,6 +125,7 @@ packInput.addEventListener('change', () => { void selectPack(packInput.value); }
 
 function render(): void {
   const snapshot = player?.snapshot(), status = snapshot?.state ?? 'idle';
+  playbackHistory.observe(loaded?.pack ?? null, snapshot ?? null, activePlan ? [activePlan] : []);
   const running = ['loading', 'scheduled', 'playing', 'paused'].includes(status);
   seed.disabled = state.disabled = running;
   packInput.disabled = loadingPack || running;
@@ -136,6 +147,8 @@ document.addEventListener('visibilitychange', () => {
   if (document.hidden && player && ['loading', 'scheduled', 'playing'].includes(player.snapshot().state)) void pauseOrResume(true);
 });
 window.addEventListener('pagehide', () => {
+  playbackHistory.observe(loaded?.pack ?? null, player?.snapshot() ?? null, activePlan ? [activePlan] : []);
+  playbackHistory.finish();
   ++operation; ++loadEpoch; const previous = player; player = null; activePlan = null;
   void previous?.dispose().catch(() => undefined); releaseOwnership();
 });
@@ -156,6 +169,8 @@ async function selectPack(choice: string): Promise<void> {
   const epoch = ++loadEpoch;
   ++operation;
   const previous = player;
+  playbackHistory.observe(loaded?.pack ?? null, previous?.snapshot() ?? null, activePlan ? [activePlan] : []);
+  playbackHistory.finish();
   player = null; loaded = null; plan = null; activePlan = null; pauseReason = '';
   loadingPack = true;
   // dispose gates output synchronously; no new context is made until explicit Play.
@@ -189,5 +204,23 @@ async function selectPack(choice: string): Promise<void> {
     if (epoch === loadEpoch) { loadingPack = false; render(); }
   }
 }
+libraryPanel = mountLibraryPanel(element('library-panel'), pageLibrary, {
+  pack: () => loaded?.pack ?? null, plan: () => plan, selectionToken: () => operation,
+  restore: (restored, preferences) => {
+    ++operation; preferencesTouched = true;
+    player?.stop(); playbackHistory.finish(); activePlan = null; releaseOwnership();
+    seed.value = String(restored.seed); state.value = restored.state; plan = restored;
+    volume.value = String(preferences.volume); muted = preferences.muted;
+    player?.setVolume(preferences.volume); player?.setMuted(muted); pauseReason = '';
+    render();
+  },
+});
+volume.addEventListener('input', () => { preferencesTouched = true; });
+volume.addEventListener('change', savePreferences);
+mute.addEventListener('click', savePreferences);
+void restorePagePreferences(pageLibrary, () => !preferencesTouched && !player,
+  value => { volume.value = String(value.volume); muted = value.muted; render(); },
+  error => libraryPanel?.error(error));
+void libraryPanel.refresh();
 function frame(): void { render(); requestAnimationFrame(frame); }
 void initialize(); requestAnimationFrame(frame);
