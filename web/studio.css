@@ -165,6 +165,8 @@ main { flex: 1; padding: 16px 18px; width: 100%; max-width: 1400px; margin: 0 au
 .set-controls label { display: flex; align-items: center; gap: 6px; font-size: 13px; }
 .perform-row { margin-top: 8px; }
 .perform-readout { margin: 4px 0 0; font-size: 13px; }
+.perform-pads .chip { min-width: 2.4em; padding-inline: 8px; }
+.chip.cue-set { border-color: #c8a24a; color: #ffe4a3; }
 .set-controls select { max-width: 100%; }
 .set-mix { margin: 0; font-weight: 600; }
 .set-sub { margin: 6px 0 0; font-size: 13px; color: var(--dim); font-weight: 600; }

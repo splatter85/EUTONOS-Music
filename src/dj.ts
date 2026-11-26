@@ -286,7 +286,7 @@ export class DeterministicDj {
   }
 
   /**
-   * S22 increment 1: a manual performance action, arbitrated against the transition phase. A grid nudge never moves
+   * S22 increment 1: a manual performance action, arbitrated against the transition phase. A grid nudge or a cue edit never moves
    * audio. A jump (or cancelling a prepared jump) moves the playhead: while a Next prepares, the preparation is
    * invalidated and re-selected from the new playhead; while a handover is scheduled but not yet audible, it is
    * cancelled, the move applied and the same armed Next re-planned (Auto's handled song stays handled, so there is
@@ -294,7 +294,7 @@ export class DeterministicDj {
    */
   private async perform(commandId: string, action: PerformAction): Promise<void> {
     if (!this.renderer.routeFree) { this.outcome(commandId, 'rejected', 'Performance actions need a set.'); return; }
-    if (action.kind === 'nudge') {
+    if (action.kind === 'nudge' || action.kind === 'cue-set' || action.kind === 'cue-clear') {
       const done = this.renderer.perform(action);
       this.outcome(commandId, done.status === 'refused' ? 'blocked' : 'applied', done.reason);
       return;

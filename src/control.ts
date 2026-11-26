@@ -19,8 +19,21 @@ export type TransportAction = 'play' | 'pause' | 'stop' | 'mute' | 'unmute';
 export type PerformAction =
   | { readonly kind: 'jump'; readonly side: 'a' | 'b'; readonly beats: number; readonly quantize: 'beat' | 'bar' | 'off' }
   | { readonly kind: 'cancel'; readonly side: 'a' | 'b' }
-  | { readonly kind: 'nudge'; readonly side: 'a' | 'b'; readonly steps: -1 | 1 };
+  | { readonly kind: 'nudge'; readonly side: 'a' | 'b'; readonly steps: -1 | 1 }
+  // S22 increment 2b (additive): hot cues, slip loops, beat roll and live nudge.
+  | { readonly kind: 'cue-set'; readonly side: 'a' | 'b'; readonly slot: number; readonly snap: 'beat' | 'bar' | 'none' }
+  | { readonly kind: 'cue-trigger'; readonly side: 'a' | 'b'; readonly slot: number; readonly quantize: 'beat' | 'bar' | 'off' }
+  | { readonly kind: 'cue-clear'; readonly side: 'a' | 'b'; readonly slot: number }
+  | { readonly kind: 'loop'; readonly side: 'a' | 'b'; readonly beats: number; readonly quantize: 'beat' | 'bar' | 'off' }
+  | { readonly kind: 'roll'; readonly side: 'a' | 'b'; readonly division: number }
+  | { readonly kind: 'release'; readonly side: 'a' | 'b' }
+  | { readonly kind: 'live-nudge'; readonly side: 'a' | 'b'; readonly steps: -1 | 1 }
+  | { readonly kind: 'live-nudge-reset'; readonly side: 'a' | 'b' };
 export const PERFORM_JUMP_BEATS = [1, 2, 4, 8, 16] as const;
+/** S22 increment 2b: slip loop lengths in beats, and beat roll divisions (1/2, 1/4, 1/8 beat). */
+export const PERFORM_LOOP_BEATS = [0.5, 1, 2, 4] as const;
+export const PERFORM_ROLL_DIVISIONS = [2, 4, 8] as const;
+export const PERFORM_CUE_SLOTS = 8;
 export type ControlRequest = RequestBase & (
   | { readonly type: 'setState'; readonly state: MusicState }
   | { readonly type: 'requestGenre'; readonly genreId: string | null }
@@ -93,6 +106,7 @@ function canonical(value: unknown): string {
 }
 const states: readonly MusicState[] = ['browse', 'explore', 'drive', 'surge', 'afterglow'];
 const actions: readonly TransportAction[] = ['play', 'pause', 'stop', 'mute', 'unmute'];
+const slot = (v: unknown): boolean => typeof v === 'number' && Number.isInteger(v) && v >= 0 && v < PERFORM_CUE_SLOTS;
 /** Strict shape check of a performance action (unknown keys refused). */
 export function validPerformAction(value: unknown): value is PerformAction {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -102,7 +116,14 @@ export function validPerformAction(value: unknown): value is PerformAction {
     case 'jump': return keys === 'beats,kind,quantize,side' && typeof a.beats === 'number' && Number.isInteger(a.beats)
       && (PERFORM_JUMP_BEATS as readonly number[]).includes(Math.abs(a.beats)) && ['beat', 'bar', 'off'].includes(a.quantize as string);
     case 'cancel': return keys === 'kind,side';
-    case 'nudge': return keys === 'kind,side,steps' && (a.steps === 1 || a.steps === -1);
+    case 'nudge': case 'live-nudge': return keys === 'kind,side,steps' && (a.steps === 1 || a.steps === -1);
+    case 'cue-set': return keys === 'kind,side,slot,snap' && slot(a.slot) && ['beat', 'bar', 'none'].includes(a.snap as string);
+    case 'cue-trigger': return keys === 'kind,quantize,side,slot' && slot(a.slot) && ['beat', 'bar', 'off'].includes(a.quantize as string);
+    case 'cue-clear': return keys === 'kind,side,slot' && slot(a.slot);
+    case 'loop': return keys === 'beats,kind,quantize,side' && (PERFORM_LOOP_BEATS as readonly unknown[]).includes(a.beats)
+      && ['beat', 'bar', 'off'].includes(a.quantize as string);
+    case 'roll': return keys === 'division,kind,side' && (PERFORM_ROLL_DIVISIONS as readonly unknown[]).includes(a.division);
+    case 'release': case 'live-nudge-reset': return keys === 'kind,side';
     default: return false;
   }
 }

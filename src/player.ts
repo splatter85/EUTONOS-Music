@@ -7,7 +7,7 @@ import {commitHybridHandoff, planHybridHandoff, type HybridBridge, type HybridBr
 import type {ProceduralPlan} from './phrase-plan.js';
 import {checkProceduralPlan, decodeProceduralSamples, ProceduralSource} from './procedural-source.js';
 import {checkedRoute, planTransition, RecordedSource, requireAudio, WebAudioClock,
-  cueFrame, type CheckedRoute, type DecodedRecording} from './web-audio.js';
+  cueFrame, liveBendFrames, type CheckedRoute, type DecodedRecording} from './web-audio.js';
 import {isBeatmatchedRecipe, type AutomaticMixPlan, type LevelMatchPlan, type MixPlannerOptions, type MixRecipe} from './mix-planner.js';
 import {bindEchoReturn, unbindEchoReturn} from './mix-automation.js';
 import {setTransitionRecord} from './mix-transition.js';
@@ -35,9 +35,26 @@ import {pickChecked, pickModelled, ENGINE_LADDER_VERSION, RUNG_TEXT, type Ladder
 import {DecisionJournal, ENGINE_RECORD_VERSION, PAIR_SEARCH_MODES, type EngineCandidateRecord, type EngineRecord, type JournalEntry,
   type PairSearchMode} from '../web/engine-journal.js';
 import type {PerformAction} from './control.js';
-import {GRID_SOURCE_LABELS, nudgeStepFrames, resolveTransportGrid, TransportMap, type BeatPosition, type DossierGridHint,
+import {BEATS_PER_BAR, GRID_SOURCE_LABELS, nudgeStepFrames, resolveTransportGrid, TransportMap, type BeatPosition, type DossierGridHint,
   type QuantizeUnit, type TransportGrid, type TransportGridSource} from '../web/transport-map.js';
 import {gridOffsetLimitFrames} from '../web/hot-cues.js';
+import {LOOP_SEAM_SECONDS, loopAudibleNative, loopPassageProblem, renderLoopPassage, type LoopPassageSpec} from '../web/loop-render.js';
+
+/** S22 increment 2b: a native frame snapped to the nearest beat or bar line ('none' keeps it). */
+function snapNative(map: TransportMap, native: number, snap: 'beat' | 'bar' | 'none'): number {
+  if (snap === 'none') return native;
+  const step = snap === 'bar' ? BEATS_PER_BAR : 1;
+  return Math.max(0, Math.round(map.nativeAtBeat(Math.round(map.beatIndexAt(native) / step) * step)));
+}
+/** S22 increment 2b: the first audio-clock frame at or after `earliest` on a grid line every `stepBeats` beats. */
+function gridLineAtOrAfter(map: TransportMap, earliest: number, stepBeats: number): number {
+  let line = Math.ceil(map.beatIndexAt(map.sourceAt(earliest)) / stepBeats - 1e-9) * stepBeats;
+  for (;;) {
+    const at = map.clockAt(Math.round(map.nativeAtBeat(line)));
+    if (at >= earliest) return at;
+    line += stepBeats;
+  }
+}
 
 export type PlayerState = 'idle' | 'loading' | 'scheduled' | 'playing' | 'paused' | 'ended' | 'closed';
 /** S05 diagnostics. The phase comes from the audio clock, not from measured device output. */
@@ -138,13 +155,45 @@ export interface PlayerSnapshot {
 
 /** S22 increment 1: one prepared (scheduled, not yet audible) playhead move. */
 export interface PreparedMove {
-  readonly side: DeckId; readonly kind: 'jump'; readonly assetId: string;
-  /** Audio-clock frame where the new playhead starts and the 10 ms equal-power splice begins. */
+  /** S22 increment 2b adds 'cue' (hot cue trigger), 'loop' (slip loop), 'roll' (beat roll) and 'live-nudge'. */
+  readonly side: DeckId; readonly kind: 'jump' | 'cue' | 'loop' | 'roll' | 'live-nudge'; readonly assetId: string;
+  /** Audio-clock frame where the new playhead starts and the 10 ms splice begins (a live nudge: where the bend starts). */
   readonly atFrame: number; readonly spliceEndFrame: number;
-  /** Native output-rate frames: what would have played at `atFrame`, and what plays instead. */
+  /** Native output-rate frames: what would have played at `atFrame`, and what plays instead (a loop: its start). */
   readonly fromNative: number; readonly toNative: number;
+  /** Jump size; a loop's or roll's repetition length in beats; 0 for a cue or live nudge. */
   readonly beats: number; readonly quantize: QuantizeUnit; readonly gridSource: TransportGridSource;
+  /** S22 increment 2b: the hot cue slot (0-7) a cue trigger plays. */
+  readonly slot?: number;
+  /** S22 increment 2b: a loop's or roll's scheduled exit (auto-exit cap, or the release) and the shadow it lands on. */
+  readonly exitFrame?: number; readonly exitNative?: number; readonly capBeats?: number; readonly released?: boolean;
+  /** S22 increment 2b: a live nudge's offset in output frames (positive: later in the song). */
+  readonly offsetFrames?: number;
+  /** S22 increment 2b: a loop's or roll's repetition length in output frames (may be fractional). */
+  readonly periodFrames?: number;
 }
+/** S22 increment 2b: an engaged slip loop or beat roll, as audible now. */
+export interface ActiveLoop {
+  readonly kind: 'loop' | 'roll'; readonly beats: number;
+  /** Native frame where every repetition starts, and the native frame the loop plays now. */
+  readonly startNative: number; readonly audibleNative: number;
+  /** Where the song would be had it never looped (the exit lands here). */
+  readonly shadowNative: number;
+  readonly exitFrame: number; readonly exitNative: number; readonly released: boolean;
+}
+/** S22 increment 2b: the minimal hot cue store the player reads and writes (web/hot-cue-store.ts implements it). */
+export interface PlayerCueStore {
+  get(sha256: string): {readonly slots: readonly {readonly slot: number; readonly frame: number}[]} | undefined;
+  setCue(sha256: string, slot: number, edit: {readonly frame: number; readonly snap: 'beat' | 'bar' | 'none'; readonly gridSource: 'measured' | 'requested'}): Promise<unknown>;
+  clearCue(sha256: string, slot: number): Promise<unknown>;
+}
+/** S22 increment 2b caps: a slip loop auto-exits after 8 bars (and at most 32 s), a beat roll after 1 bar. */
+export const LOOP_CAP_BEATS = 32;
+export const LOOP_CAP_SECONDS = 32;
+export const ROLL_CAP_BEATS = 4;
+/** S22 increment 2b: live nudge step and bound (output frames = round(seconds * rate)); never persisted. */
+export const LIVE_NUDGE_STEP_SECONDS = 0.005;
+export const LIVE_NUDGE_LIMIT_SECONDS = 0.05;
 export interface PerformRequested {
   readonly action: PerformAction;
   readonly status: 'prepared' | 'applied' | 'cancelled' | 'refused';
@@ -162,6 +211,10 @@ export interface AudibleDeckTransport {
   /** Null when a beat jump can be scheduled now, else why not. */
   readonly notReady: string | null;
   readonly lastMove: PreparedMove | null;
+  /** S22 increment 2b: the engaged loop or roll (null when none is audible). */
+  readonly loop: ActiveLoop | null;
+  /** S22 increment 2b: the deck's live nudge offset in milliseconds (memory only, never saved). */
+  readonly liveNudgeMs: number;
 }
 /** Requested, prepared and audible performance state, kept distinct. */
 export interface PerformanceSnapshot {
@@ -816,12 +869,32 @@ export class SmallPlayer {
       base: {clockFrame: now, nativeFrame: native}, grid: this.gridFor(voice.set.asset)});
   }
 
+  // S22 increment 2b: slip loops / rolls (prepared until they engage, then audible until their exit splice ends),
+  // the per-deck live nudge (memory only, never saved) and the hot cue store.
+  private readonly perfLoops = new Map<DeckId, PreparedMove>();
+  private readonly liveOffsets = new Map<DeckId, {readonly assetId: string; readonly frames: number}>();
+  private cueStore: PlayerCueStore | null = null;
+  /** S22 increment 2b: the hot cue store that cue set / trigger / clear read and write (null refuses hot cues). */
+  setHotCueStore(store: PlayerCueStore | null): void { this.cueStore = store; }
+  get hotCueStore(): PlayerCueStore | null { return this.cueStore; }
+  /** S22 increment 2b: the live nudge of a deck's current song in output frames (0 once the song has left the deck). */
+  liveNudgeFrames(side: DeckId): number {
+    const voice = this.deckVoice(side), entry = this.liveOffsets.get(side);
+    if (!entry) return 0;
+    if (!voice || voice.set.asset.id !== entry.assetId) { this.liveOffsets.delete(side); return 0; }
+    return entry.frames;
+  }
+
   /**
    * One manual performance action on the audio clock (no timers). A jump moves the playhead by whole beats at the
    * next beat/bar (or 100 ms ahead with quantize off) through a transactional 10 ms equal-power splice; cancel
-   * withdraws a prepared jump before it fires; nudge shifts the song's grid by 5 ms (max +-50 ms). A refusal changes
-   * nothing. `dryRun` reports what would happen without scheduling. `ignorePending` is the DJ's re-plan path: it
-   * checks readiness as if a not-yet-audible handover were cancelled first.
+   * withdraws a prepared move before it fires; nudge shifts the song's grid by 5 ms (max +-50 ms). Increment 2b:
+   * cue set/clear edit the hot cue store (no audio change); cue trigger jumps to a stored cue through the same splice;
+   * loop/roll schedule a slip loop or beat roll whose exit lands where the song would have been (auto-exit 8 bars /
+   * 1 bar); release brings the exit forward to the next quantized line; live nudge bends the playback speed briefly
+   * (max 2%) to move the deck 5 ms (max +-50 ms, memory only). A refusal changes nothing. `dryRun` reports what would
+   * happen without scheduling. `ignorePending` is the DJ's re-plan path: it checks readiness as if a not-yet-audible
+   * handover were cancelled first.
    */
   perform(action: PerformAction, options: {readonly dryRun?: boolean; readonly ignorePending?: boolean} = {}): PerformResult {
     if (this.routeFree) this.settleCompletedTransition();
@@ -830,67 +903,209 @@ export class SmallPlayer {
       if (!options.dryRun) this.perfRequested = {action: structuredClone(action), status, reason};
       return move ? {status, reason, move} : {status, reason};
     };
-    const side = action.side;
+    const side = action.side, dryRun = options.dryRun === true;
     if (!this.routeFree || !this.deckMixer) return result('refused', 'Performance actions need a set.');
     const voice = this.deckVoice(side);
     if (!voice) return result('refused', `Deck ${side.toUpperCase()} has no song.`);
-    const asset = voice.set.asset, sha = asset.file.sha256;
+    const asset = voice.set.asset, sha = asset.file.sha256, rate = this.clock.sampleRate, fileRate = asset.file.sample_rate;
     if (action.kind === 'nudge') {
-      const fileRate = asset.file.sample_rate, limit = gridOffsetLimitFrames(fileRate);
+      const limit = gridOffsetLimitFrames(fileRate);
       const next = this.gridOffsetOf(sha) + action.steps * nudgeStepFrames(fileRate);
       if (Math.abs(next) > limit) return result('refused', `The grid nudge is already at its ${Math.round(1000 * limit / fileRate)} ms limit.`);
-      if (options.dryRun) return result('applied', 'Grid nudge allowed.');
+      if (dryRun) return result('applied', 'Grid nudge allowed.');
       this.setGridOffset(sha, next);
       return result('applied', `Grid nudged ${action.steps > 0 ? 'later' : 'earlier'}; now ${(1000 * next / fileRate).toFixed(1)} ms. Only later quantized actions use it; the music is unchanged.`);
+    }
+    if (action.kind === 'cue-set' || action.kind === 'cue-clear') {
+      // Editing a cue never moves audio, so it needs no arbitration.
+      const store = this.cueStore, label = `Cue ${action.slot + 1}`;
+      if (!store) return result('refused', 'Hot cues need the cue store; none is connected to this player.');
+      const stored = (): {readonly slot: number; readonly frame: number} | undefined => store.get(sha)?.slots.find(s => s.slot === action.slot);
+      if (action.kind === 'cue-clear') {
+        if (!stored()) return result('refused', `${label} is empty on this song.`);
+        if (dryRun) return result('applied', `${label} can be cleared.`);
+        void store.clearCue(sha, action.slot).catch(() => undefined);
+        if (stored()) return result('refused', `${label} could not be cleared.`);
+        return result('applied', `${label} cleared on this song.`);
+      }
+      const map = this.transport(side);
+      if (!map) return result('refused', 'The deck has no playhead to mark.');
+      const native = snapNative(map, map.sourceAt(this.clock.currentFrame), action.snap);
+      const frame = Math.round(native * fileRate / rate);
+      if (native < 0 || native >= map.nativeFrames) return result('refused', `${label} would fall outside the song.`);
+      const edit = {frame, snap: action.snap, gridSource: map.grid.measured ? 'measured' as const : 'requested' as const};
+      if (dryRun) return result('applied', `${label} can be set.`);
+      void store.setCue(sha, action.slot, edit).catch(() => undefined);
+      if (stored()?.frame !== frame) return result('refused', `${label} could not be stored.`);
+      return result('applied', `${label} set at ${(native / rate).toFixed(3)} s of the song (${action.snap === 'none' ? 'not snapped' : `snapped to the nearest ${action.snap}`}, ${GRID_SOURCE_LABELS[map.grid.source]}).`);
     }
     const pendingHandover = this.plan !== null || this.mixAbort !== null;
     if (pendingHandover && !options.ignorePending) {
       return result('refused', 'A handover is being prepared or is scheduled; the DJ must re-plan it around a playhead move.');
     }
     const now = this.clock.currentFrame;
+    const loopMove = this.perfLoops.get(side);
+    if (action.kind === 'release' || (action.kind === 'cancel' && loopMove)) {
+      if (!loopMove) return result('refused', `No loop or roll on deck ${side.toUpperCase()}.`);
+      const what = loopMove.kind === 'roll' ? 'roll' : 'loop';
+      if (now < loopMove.atFrame) {
+        // Not engaged yet: releasing or cancelling withdraws it.
+        if (now + 128 >= loopMove.atFrame) return result('refused', `Too late: the ${what} is about to engage.`);
+        if (dryRun) return result('cancelled', `The prepared ${what} can be cancelled.`, loopMove);
+        if (!voice.source.cancelLoop()) return result('refused', `Too late: the ${what} could not be withdrawn.`);
+        this.perfLoops.delete(side);
+        return result('cancelled', `Prepared ${what} cancelled; the song keeps playing from where it was.`, loopMove);
+      }
+      return this.releaseLoop(side, voice, loopMove, dryRun, result);
+    }
     if (action.kind === 'cancel') {
       const move = this.perfMoves.get(side);
-      if (!move) return result('refused', `No prepared jump on deck ${side.toUpperCase()}.`);
-      if (now + 128 >= move.atFrame) return result('refused', 'Too late: the jump is about to fire or has fired.');
-      if (options.dryRun) return result('cancelled', 'The prepared jump can be cancelled.', move);
-      if (!voice.source.cancelSegment()) return result('refused', 'Too late: the jump could not be withdrawn.');
+      if (!move) return result('refused', `No prepared jump, cue or loop on deck ${side.toUpperCase()}.`);
+      if (move.kind === 'live-nudge') return result('refused', 'A live nudge cannot be withdrawn; nudge the other way instead.');
+      if (now + 128 >= move.atFrame) return result('refused', 'Too late: the move is about to fire or has fired.');
+      if (dryRun) return result('cancelled', 'The prepared move can be cancelled.', move);
+      if (!voice.source.cancelSegment()) return result('refused', 'Too late: the move could not be withdrawn.');
       this.perfMoves.delete(side);
-      return result('cancelled', `Prepared jump cancelled; the song keeps playing from where it was.`, move);
+      return result('cancelled', `Prepared ${move.kind === 'cue' ? 'cue' : 'jump'} cancelled; the song keeps playing from where it was.`, move);
     }
-    // Beat jump.
+    // Playhead moves: jump, cue trigger, loop, roll, live nudge.
     if (this.perfMoves.has(side)) return result('refused', 'A jump is already prepared on this deck; cancel it or let it fire first.');
     const why = this.performanceReady(side, !!options.ignorePending);
     if (why) return result('refused', why);
     const map = this.transport(side);
     if (!map) return result('refused', 'The deck has no playhead to move.');
-    const at = map.nextQuantum(now, action.quantize), fromNative = map.sourceAt(at);
-    const toNative = map.jumpTarget(fromNative, action.beats);
-    if (!map.targetInRange(toNative)) {
-      return result('refused', `A ${action.beats > 0 ? '+' : ''}${action.beats} beat jump would leave the song (the target must be at least one bar before the end).`);
+    const gridSource = map.grid.source, gridLabel = GRID_SOURCE_LABELS[gridSource];
+    // On the DJ's re-plan path a not-yet-audible handover exit (which shortens the voice) is cancelled first.
+    const songEnd = options.ignorePending ? Math.max(voice.source.endFrame, map.clockAt(map.nativeFrames)) : voice.source.endFrame;
+    const commitMove = (move: PreparedMove, schedule: () => void, reason: string, loop = false): PerformResult => {
+      if (dryRun) return result('prepared', 'The move can be scheduled.', move);
+      try { schedule(); }
+      catch (error) { return result('refused', `${error instanceof Error ? error.message : String(error)} The song keeps playing unchanged.`); }
+      (loop ? this.perfLoops : this.perfMoves).set(side, move);
+      // A background pair-search table planned from the old playhead is stale now.
+      this.cancelPairSearch('the playhead moved');
+      return result('prepared', reason, move);
+    };
+    if (action.kind === 'jump' || action.kind === 'cue-trigger') {
+      let toNative: number, label: string;
+      const at = map.nextQuantum(now, action.quantize), fromNative = map.sourceAt(at);
+      if (action.kind === 'jump') {
+        toNative = map.jumpTarget(fromNative, action.beats);
+        if (!map.targetInRange(toNative)) {
+          return result('refused', `A ${action.beats > 0 ? '+' : ''}${action.beats} beat jump would leave the song (the target must be at least one bar before the end).`);
+        }
+        label = `Jump ${action.beats > 0 ? '+' : ''}${action.beats} beat${Math.abs(action.beats) === 1 ? '' : 's'}`;
+      } else {
+        if (!this.cueStore) return result('refused', 'Hot cues need the cue store; none is connected to this player.');
+        const cue = this.cueStore.get(sha)?.slots.find(s => s.slot === action.slot);
+        if (!cue) return result('refused', `Cue ${action.slot + 1} is empty on this song.`);
+        toNative = Math.round(cue.frame * rate / fileRate);
+        if (!map.targetInRange(toNative)) return result('refused', `Cue ${action.slot + 1} is too close to the end of the song (at least one bar must follow it).`);
+        label = `Cue ${action.slot + 1} (${(toNative / rate).toFixed(2)} s)`;
+      }
+      if (at + map.spliceFrames >= songEnd) return result('refused', 'The song ends before the move could finish.');
+      const move: PreparedMove = {side, kind: action.kind === 'jump' ? 'jump' : 'cue', assetId: asset.id, atFrame: at,
+        spliceEndFrame: at + map.spliceFrames, fromNative, toNative, beats: action.kind === 'jump' ? action.beats : 0,
+        quantize: action.quantize, gridSource, ...(action.kind === 'cue-trigger' ? {slot: action.slot} : {})};
+      const unit = action.quantize === 'off' ? 'unquantized, 100 ms ahead' : `on the next ${action.quantize}`;
+      return commitMove(move, () => voice.source.scheduleSegment(this.clock.stamp(at), toNative, map.spliceFrames),
+        `${label} prepared ${unit} (${gridLabel}). Cancellable until it fires.`);
     }
-    if (at + map.spliceFrames >= voice.source.endFrame) return result('refused', 'The song ends before the jump could finish.');
-    const move: PreparedMove = {side, kind: 'jump', assetId: asset.id, atFrame: at, spliceEndFrame: at + map.spliceFrames,
-      fromNative, toNative, beats: action.beats, quantize: action.quantize, gridSource: map.grid.source};
-    if (options.dryRun) return result('prepared', 'The jump can be scheduled.', move);
-    try { voice.source.scheduleSegment(this.clock.stamp(at), toNative, map.spliceFrames); }
-    catch (error) { return result('refused', `${error instanceof Error ? error.message : String(error)} The song keeps playing unchanged.`); }
-    this.perfMoves.set(side, move);
-    // A background pair-search table planned from the old playhead is stale now.
+    if (action.kind === 'loop' || action.kind === 'roll') {
+      const roll = action.kind === 'roll', what = roll ? 'roll' : 'loop';
+      const beats = roll ? 1 / action.division : action.beats, quantize: QuantizeUnit = roll ? 'beat' : action.quantize;
+      const earliest = now + map.leadFrames;
+      const at = roll ? gridLineAtOrAfter(map, earliest, beats) : quantize === 'off' ? earliest : map.nextQuantum(now, quantize);
+      const startNative = map.sourceAt(at), startBeat = map.beatIndexAt(startNative);
+      const periodFrames = map.nativeAtBeat(startBeat + beats) - map.nativeAtBeat(startBeat);
+      const splice = map.spliceFrames, endLimit = map.nativeFrames - Math.ceil(map.barFrames);
+      const exitNativeFor = (b: number): number => Math.round(map.nativeAtBeat(startBeat + b));
+      let capBeats = roll ? ROLL_CAP_BEATS : LOOP_CAP_BEATS;
+      while (capBeats > beats && (exitNativeFor(capBeats) > endLimit || exitNativeFor(capBeats) - startNative > LOOP_CAP_SECONDS * rate)) capBeats -= beats;
+      const exitNative = exitNativeFor(capBeats), exitAt = at + exitNative - startNative;
+      if (exitNative > endLimit) return result('refused', `Not enough song left for this ${what} (at least one bar must follow its exit).`);
+      if (exitAt + splice >= songEnd) return result('refused', `The song ends before the ${what} could finish.`);
+      const spec: LoopPassageSpec = {startNative, periodFrames, frames: exitAt + splice - at + 1, seamFrames: Math.round(LOOP_SEAM_SECONDS * rate)};
+      const problem = loopPassageProblem(spec, map.nativeFrames);
+      if (problem) return result('refused', problem);
+      const move: PreparedMove = {side, kind: roll ? 'roll' : 'loop', assetId: asset.id, atFrame: at, spliceEndFrame: at + splice,
+        fromNative: startNative, toNative: startNative, beats, quantize, gridSource, exitFrame: exitAt, exitNative, capBeats,
+        released: false, periodFrames};
+      const size = roll ? `1/${action.division} beat` : `${beats === 0.5 ? '1/2' : beats} beat${beats === 1 ? '' : 's'}`;
+      const where = roll ? `on the next 1/${action.division}-beat line` : quantize === 'off' ? 'unquantized, 100 ms ahead' : `on the next ${quantize}`;
+      const capText = capBeats % 4 === 0 ? `${capBeats / 4} bar${capBeats === 4 ? '' : 's'}` : `${capBeats} beats`;
+      return commitMove(move, () => {
+        const native = voice.source.nativeRecording.buffer;
+        const channels = Array.from({length: native.numberOfChannels}, (_, i) => native.getChannelData(i));
+        const rendered = renderLoopPassage(channels, spec);
+        const passage = this.context.createBuffer(native.numberOfChannels, spec.frames, rate);
+        rendered.forEach((data, i) => passage.copyToChannel(data as Float32Array<ArrayBuffer>, i));
+        voice.source.scheduleLoop(this.clock.stamp(at), {passage, startNative, exitAt, spliceFrames: splice});
+      }, `Slip ${what} of ${size} prepared ${where} (${gridLabel}). The song keeps running underneath; it exits where the song would have been, automatically after ${capText} unless released first.`, true);
+    }
+    // Live nudge: a brief speed bend (at most 2%) that moves this deck 5 ms; memory only.
+    const step = Math.round(LIVE_NUDGE_STEP_SECONDS * rate), limit = Math.round(LIVE_NUDGE_LIMIT_SECONDS * rate);
+    const current = this.liveNudgeFrames(side);
+    const offset = action.kind === 'live-nudge-reset' ? -current : action.steps * step;
+    if (offset === 0) return result('refused', 'There is no live nudge to undo on this deck.');
+    if (Math.abs(current + offset) > limit) return result('refused', `The live nudge is already at its ${Math.round(LIVE_NUDGE_LIMIT_SECONDS * 1000)} ms limit.`);
+    const bendFrames = liveBendFrames(offset), at = Math.ceil((now + map.leadFrames) / 128) * 128;
+    const fromNative = map.sourceAt(at + bendFrames), toNative = fromNative + offset;
+    if (toNative < 0 || toNative >= map.nativeFrames - Math.ceil(map.barFrames) || at + bendFrames >= songEnd - offset) {
+      return result('refused', 'The song ends too soon for a live nudge.');
+    }
+    const move: PreparedMove = {side, kind: 'live-nudge', assetId: asset.id, atFrame: at, spliceEndFrame: at + bendFrames,
+      fromNative, toNative, beats: 0, quantize: 'off', gridSource, offsetFrames: offset};
+    const total = current + offset, ms = (frames: number): string => `${frames > 0 ? '+' : ''}${(1000 * frames / rate).toFixed(1)} ms`;
+    const committed = commitMove(move, () => voice.source.scheduleBend(this.clock.stamp(at), offset, bendFrames),
+      `${action.kind === 'live-nudge-reset' ? 'Live nudge reset' : `Live nudge ${offset > 0 ? 'ahead' : 'back'}`}: the speed bends by ` +
+      `${(100 * offset / bendFrames).toFixed(2)}% for ${(bendFrames / rate).toFixed(2)} s; deck offset now ${ms(total)} (memory only, never saved).`);
+    if (!dryRun && committed.status === 'prepared') {
+      if (total === 0) this.liveOffsets.delete(side); else this.liveOffsets.set(side, {assetId: asset.id, frames: total});
+    }
+    return committed;
+  }
+
+  /** Brings an engaged loop's exit forward to its next quantized line (a roll: its next subdivision line). */
+  private releaseLoop(side: DeckId, voice: Voice & {source: RecordedSource}, move: PreparedMove, dryRun: boolean,
+    result: (status: PerformResult['status'], reason: string, move?: PreparedMove) => PerformResult): PerformResult {
+    const now = this.clock.currentFrame, what = move.kind === 'roll' ? 'roll' : 'loop', exitFrame = move.exitFrame!;
+    if (move.released) return result('refused', `The ${what} is already released; it exits on its line.`);
+    if (now + 128 >= exitFrame) return result('refused', `Too late: the ${what} is already exiting.`);
+    const map = this.transport(side);
+    if (!map) return result('refused', 'The deck has no playhead to move.');
+    // The transport follows the shadow (where the song would be), so grid lines are the song's own lines.
+    const earliest = Math.max(now + map.leadFrames, move.spliceEndFrame + 1);
+    const at = move.kind === 'roll' ? gridLineAtOrAfter(map, earliest, move.beats)
+      : move.quantize === 'off' ? earliest : gridLineAtOrAfter(map, earliest, move.quantize === 'bar' ? 4 : 1);
+    if (at >= exitFrame) return result('refused', `The ${what} already exits at or before its next ${move.kind === 'roll' ? 'line' : move.quantize}; nothing to release.`);
+    const exitNative = move.fromNative + at - move.atFrame;
+    const released: PreparedMove = {...move, exitFrame: at, exitNative, released: true};
+    if (dryRun) return result('prepared', `The ${what} can be released.`, released);
+    try { voice.source.retimeLoopExit(this.clock.stamp(at)); }
+    catch (error) { return result('refused', `${error instanceof Error ? error.message : String(error)} The ${what} keeps its scheduled exit.`); }
+    this.perfLoops.set(side, released);
     this.cancelPairSearch('the playhead moved');
-    const unit = action.quantize === 'off' ? 'unquantized, 100 ms ahead' : `on the next ${action.quantize}`;
-    return result('prepared', `Jump ${action.beats > 0 ? '+' : ''}${action.beats} beat${Math.abs(action.beats) === 1 ? '' : 's'} prepared ${unit} (${GRID_SOURCE_LABELS[map.grid.source]}). Cancellable until it fires.`, move);
+    const unit = move.kind === 'roll' ? 'subdivision line' : move.quantize === 'off' ? 'moment (100 ms ahead)' : move.quantize;
+    return result('prepared', `${what === 'roll' ? 'Roll' : 'Loop'} release prepared on the next ${unit}: the song resumes at ${(exitNative / this.clock.sampleRate).toFixed(2)} s, where it would have been.`, released);
   }
 
   /** Records a refusal decided by the DJ (for example an audible handover) as the latest requested action. */
   notePerformRefusal(action: PerformAction, reason: string): void { this.perfRequested = {action: structuredClone(action), status: 'refused', reason}; }
 
-  /** Moves whose fire frame has passed become the deck's last audible move. */
+  /** Moves whose fire frame has passed become the deck's last audible move; loops retire once their exit has spliced. */
   private retirePerformedMoves(): void {
     const now = this.clock.currentFrame;
     for (const [side, move] of [...this.perfMoves]) {
       const voice = this.deckVoice(side);
       if (!voice || voice.set.asset.id !== move.assetId) { this.perfMoves.delete(side); continue; }
       if (now >= move.atFrame) { this.perfMoves.delete(side); this.perfLast.set(side, move); }
+    }
+    for (const [side, move] of [...this.perfLoops]) {
+      const voice = this.deckVoice(side);
+      if (!voice || voice.set.asset.id !== move.assetId) { this.perfLoops.delete(side); continue; }
+      if (now >= move.exitFrame! + move.spliceEndFrame - move.atFrame) { this.perfLoops.delete(side); this.perfLast.set(side, move); continue; }
+      if (voice.source.loopState?.at !== move.atFrame) this.perfLoops.delete(side);
     }
   }
 
@@ -902,14 +1117,18 @@ export class SmallPlayer {
       const voice = this.deckVoice(side), map = voice ? this.transport(side) : null;
       if (!voice || !map) continue;
       const nativeFrame = map.sourceAt(frame), sha = voice.set.asset.file.sha256, offset = this.gridOffsetOf(sha);
-      const last = this.perfLast.get(side);
+      const last = this.perfLast.get(side), lm = this.perfLoops.get(side);
+      const loop: ActiveLoop | null = lm && frame >= lm.atFrame ? {kind: lm.kind === 'roll' ? 'roll' : 'loop', beats: lm.beats,
+        startNative: lm.fromNative, shadowNative: nativeFrame, exitFrame: lm.exitFrame!, exitNative: lm.exitNative!, released: lm.released === true,
+        audibleNative: frame < lm.exitFrame! ? loopAudibleNative(frame - lm.atFrame, {startNative: lm.fromNative, periodFrames: lm.periodFrames!}) : nativeFrame} : null;
       audible.push({side, assetId: voice.set.asset.id, nativeFrame, beat: map.beatAt(frame), gridSource: map.grid.source,
         gridLabel: GRID_SOURCE_LABELS[map.grid.source], gridOffsetFileFrames: offset,
         gridOffsetMs: Math.round(10000 * offset / voice.set.asset.file.sample_rate) / 10,
-        notReady: this.performanceReady(side), lastMove: last && last.assetId === voice.set.asset.id ? {...last} : null});
+        notReady: this.performanceReady(side), lastMove: last && last.assetId === voice.set.asset.id ? {...last} : null,
+        loop, liveNudgeMs: Math.round(10000 * this.liveNudgeFrames(side) / this.clock.sampleRate) / 10});
     }
     return {requested: this.perfRequested ? structuredClone(this.perfRequested) : null,
-      prepared: [...this.perfMoves.values()].map(m => ({...m})), audible};
+      prepared: [...this.perfMoves.values(), ...[...this.perfLoops.values()].filter(m => frame < m.atFrame)].map(m => ({...m})), audible};
   }
 
 
@@ -1182,7 +1401,9 @@ export class SmallPlayer {
     // S22: after a playhead move the voice plays native PCM at unity from its latest anchor; "buffer" frames are
     // native frames. Nothing may be planned before the move's splice has finished.
     const splice = outgoing.pendingSegment ? outgoing.pendingSegment.end - outgoing.pendingSegment.at : 0;
-    const bufferAt = (clockFrame: number): number => base.native + Math.max(clockFrame, base.clock + splice) - base.clock;
+    // S22 increment 2b: a handover (its pre-roll included) is planned no earlier than 2 s after a loop's exit splice.
+    const loop = outgoing.loopState, floor = Math.max(base.clock + splice, loop ? loop.exitEnd + 2 * rate : -Infinity);
+    const bufferAt = (clockFrame: number): number => base.native + Math.max(clockFrame, floor) - base.clock;
     return {outgoing, fromSet, nativeFrames, toNative: (b: number): number => b, toBuffer: (n: number): number => n, bufferAt,
       earliestNative: (): number => bufferAt(this.clock.currentFrame + this.leadFrames + 2 * rate), entryNative, delayFor,
       atFor: (plan: ChosenSet['plan']): ClockStamp => this.clock.stamp(base.clock + plan.fromExitFrame - base.native + delayFor(plan)),
@@ -1656,7 +1877,7 @@ export class SmallPlayer {
     const last = this.voices.at(-1)!;
     for (const voice of this.voices.slice(0, -1)) {
       voice.source.release();
-      if (voice.set) { this.perfMoves.delete(voice.set.deck); this.perfLast.delete(voice.set.deck); }
+      if (voice.set) { this.perfMoves.delete(voice.set.deck); this.perfLast.delete(voice.set.deck); this.perfLoops.delete(voice.set.deck); this.liveOffsets.delete(voice.set.deck); }
     }
     this.voices = [last];
     if (last.source instanceof RecordedSource) last.source.settleMixEntry();
@@ -1701,7 +1922,7 @@ export class SmallPlayer {
     this.abortMixPreparation();
     for (const voice of this.voices) voice.source.release();
     this.voices = [];
-    this.perfMoves.clear(); this.perfLast.clear();
+    this.perfMoves.clear(); this.perfLast.clear(); this.perfLoops.clear(); this.liveOffsets.clear();
     this.plan = null;
     this.hybrid = null;
     this.mix = null;

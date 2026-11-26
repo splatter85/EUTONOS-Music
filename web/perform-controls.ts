@@ -1,10 +1,11 @@
 /**
  * S22 increment 1: Studio's performance row for each deck (beat jump, quantize, grid nudge) and the
- * requested / prepared / audible readout. Gestures go through the DJ as manual `perform` requests; this file never
+ * requested / prepared / audible readout. Increment 2b adds hot cue pads 1-8 (play / set / clear), slip loops,
+ * beat rolls, release and the live nudge, with the loop's shadow position shown. Gestures go through the DJ as manual `perform` requests; this file never
  * schedules audio. The per-song grid nudge is saved through the hot cue store (PC file when the relay is connected,
  * otherwise this browser only). Listening is NOT TESTED.
  */
-import type {PerformAction} from '../src/control.js';
+import {PERFORM_CUE_SLOTS, PERFORM_LOOP_BEATS, PERFORM_ROLL_DIVISIONS, type PerformAction} from '../src/control.js';
 import type {AudioAsset} from '../src/pack-types.js';
 import type {PerformanceSnapshot, PreparedMove, SmallPlayer} from '../src/player.js';
 import type {HotCueStore} from './hot-cue-store.js';
@@ -30,11 +31,22 @@ export interface PerformControlsOptions {
 }
 
 interface DeckRow {back: HTMLButtonElement; forward: HTMLButtonElement; cancel: HTMLButtonElement; earlier: HTMLButtonElement;
-  later: HTMLButtonElement; audible: HTMLElement; prepared: HTMLElement}
+  later: HTMLButtonElement; audible: HTMLElement; prepared: HTMLElement;
+  pads: HTMLButtonElement[]; loops: HTMLButtonElement[]; rolls: HTMLButtonElement[]; release: HTMLButtonElement;
+  liveBack: HTMLButtonElement; liveAhead: HTMLButtonElement; liveReset: HTMLButtonElement; loopReadout: HTMLElement}
+type CueMode = 'auto' | 'set' | 'clear';
+const CUE_MODE_TEXT: Readonly<Record<CueMode, string>> = {auto: 'play (set if empty)', set: 'set at playhead', clear: 'clear'};
+const beatsText = (beats: number): string => beats === 0.5 ? '½' : String(beats);
 
 /** Plain-language description of one prepared move (seconds on the song's own timeline). */
 export function describeMove(move: PreparedMove, sampleRate: number): string {
   const s = (frames: number): string => (frames / sampleRate).toFixed(2) + ' s';
+  if (move.kind === 'cue') return `Cue ${(move.slot ?? 0) + 1} (${move.quantize === 'off' ? 'unquantized' : 'on the ' + move.quantize}): ${s(move.fromNative)} → ${s(move.toNative)} of the song.`;
+  if (move.kind === 'loop' || move.kind === 'roll') {
+    return `${move.kind === 'roll' ? `Roll 1/${Math.round(1 / move.beats)} beat` : `Loop ${beatsText(move.beats)} beat${move.beats === 1 ? '' : 's'}`} from ${s(move.fromNative)}; ` +
+      `${move.released ? 'released, exits' : 'auto-exits'} at ${s(move.exitNative ?? move.fromNative)} of the song.`;
+  }
+  if (move.kind === 'live-nudge') return `Live nudge ${(move.offsetFrames ?? 0) > 0 ? '+' : ''}${(1000 * (move.offsetFrames ?? 0) / sampleRate).toFixed(1)} ms (speed bend, not saved).`;
   return `Jump ${move.beats > 0 ? '+' : ''}${move.beats} beat${Math.abs(move.beats) === 1 ? '' : 's'} (${move.quantize === 'off' ? 'unquantized' : 'on the ' + move.quantize}): ` +
     `${s(move.fromNative)} → ${s(move.toNative)} of the song.`;
 }
@@ -44,6 +56,8 @@ export class PerformControls {
   private readonly beats: HTMLSelectElement;
   private readonly quantize: HTMLSelectElement;
   private readonly requested: HTMLElement;
+  private readonly cueMode: HTMLSelectElement;
+  private readonly cueSnap: HTMLSelectElement;
   /** Songs (by file hash) whose stored nudge / dossier grid was already handed to the player. */
   private readonly loadedOffsets = new Set<string>();
   private readonly askedDossiers = new Set<string>();
@@ -60,7 +74,15 @@ export class PerformControls {
     this.quantize = el('select'); this.quantize.id = 'perform-quantize'; this.quantize.autocomplete = 'off';
     for (const unit of QUANTIZE_UNITS) { const o = el('option', '', QUANTIZE_TEXT[unit]); o.value = unit; o.selected = unit === 'beat'; this.quantize.append(o); }
     quantizeLabel.append(this.quantize);
-    top.append(beatsLabel, quantizeLabel);
+    const modeLabel = el('label', '', 'Cue pads');
+    this.cueMode = el('select'); this.cueMode.id = 'perform-cue-mode'; this.cueMode.autocomplete = 'off';
+    for (const mode of ['auto', 'set', 'clear'] as const) { const o = el('option', '', CUE_MODE_TEXT[mode]); o.value = mode; this.cueMode.append(o); }
+    modeLabel.append(this.cueMode);
+    const snapLabel = el('label', '', 'Cue snap');
+    this.cueSnap = el('select'); this.cueSnap.id = 'perform-cue-snap'; this.cueSnap.autocomplete = 'off';
+    for (const snap of ['beat', 'bar', 'none'] as const) { const o = el('option', '', snap === 'none' ? 'none' : `nearest ${snap}`); o.value = snap; this.cueSnap.append(o); }
+    snapLabel.append(this.cueSnap);
+    top.append(beatsLabel, quantizeLabel, modeLabel, snapLabel);
     host.append(top);
     for (const side of ['a', 'b'] as const) {
       const name = 'Deck ' + side.toUpperCase();
@@ -80,11 +102,63 @@ export class PerformControls {
       const prepared = el('span', 'dim'); prepared.id = `perform-${side}-prepared`;
       line.append(el('strong', '', name), back, forward, cancel, earlier, later);
       const readout = el('p', 'dim perform-readout'); readout.append(audible, document.createTextNode(' '), prepared);
-      host.append(line, readout);
-      this.rows.set(side, {back, forward, cancel, earlier, later, audible, prepared});
+      // Increment 2b: hot cue pads, slip loops, beat rolls, release and the live nudge.
+      const cueLine = el('div', 'set-controls perform-row perform-pads'); cueLine.id = `perform-${side}-cues`;
+      const pads = Array.from({length: PERFORM_CUE_SLOTS}, (_, slot) => {
+        const pad = button(String(slot + 1), `${name} hot cue ${slot + 1}`); pad.id = `perform-${side}-cue-${slot + 1}`;
+        pad.addEventListener('click', () => { void this.pad(side, slot); });
+        return pad;
+      });
+      cueLine.append(el('strong', '', 'Cues'), ...pads);
+      const loopLine = el('div', 'set-controls perform-row'); loopLine.id = `perform-${side}-loops`;
+      const loops = PERFORM_LOOP_BEATS.map(beats => {
+        const b = button(`Loop ${beatsText(beats)}`, `${name} slip loop of ${beats} beat${beats === 1 ? '' : 's'}`);
+        b.id = `perform-${side}-loop-${String(beats).replace('.', '_')}`; b.setAttribute('aria-pressed', 'false');
+        b.addEventListener('click', () => { void this.toggleLoop(side, {kind: 'loop', side, beats, quantize: this.quantize.value as QuantizeUnit}); });
+        return b;
+      });
+      const rolls = PERFORM_ROLL_DIVISIONS.map(division => {
+        const b = button(`Roll 1/${division}`, `${name} beat roll of 1/${division} beat`);
+        b.id = `perform-${side}-roll-${division}`; b.setAttribute('aria-pressed', 'false');
+        b.addEventListener('click', () => { void this.toggleLoop(side, {kind: 'roll', side, division}); });
+        return b;
+      });
+      const release = button('Release', `${name} release the loop or roll on its next line`); release.id = `perform-${side}-release`;
+      release.addEventListener('click', () => { void options.send({kind: 'release', side}); });
+      const liveBack = button('Nudge −5 ms', `${name} live nudge 5 ms back`), liveAhead = button('Nudge +5 ms', `${name} live nudge 5 ms ahead`);
+      const liveReset = button('Nudge reset', `${name} undo the live nudge`);
+      liveBack.id = `perform-${side}-live-back`; liveAhead.id = `perform-${side}-live-ahead`; liveReset.id = `perform-${side}-live-reset`;
+      liveBack.addEventListener('click', () => { void options.send({kind: 'live-nudge', side, steps: -1}); });
+      liveAhead.addEventListener('click', () => { void options.send({kind: 'live-nudge', side, steps: 1}); });
+      liveReset.addEventListener('click', () => { void options.send({kind: 'live-nudge-reset', side}); });
+      loopLine.append(el('strong', '', 'Loop'), ...loops, ...rolls, release, liveBack, liveAhead, liveReset);
+      const loopReadout = el('p', 'dim perform-readout'); loopReadout.id = `perform-${side}-loop-readout`; loopReadout.setAttribute('role', 'status');
+      host.append(line, cueLine, loopLine, readout, loopReadout);
+      this.rows.set(side, {back, forward, cancel, earlier, later, audible, prepared, pads, loops, rolls, release, liveBack, liveAhead, liveReset, loopReadout});
     }
     this.requested = el('p', 'dim'); this.requested.id = 'perform-requested'; this.requested.setAttribute('role', 'status');
     host.append(this.requested);
+  }
+
+  /** The hash of the song on a deck, if any. */
+  private deckSha(side: 'a' | 'b'): string | null {
+    const player = this.options.player(), id = player?.deckSnapshot()?.[side].assetId;
+    return id ? player!.setSongs().find(a => a.id === id)?.file.sha256 ?? null : null;
+  }
+  /** A cue pad: play the cue (quantized like a jump), set it at the playhead (snapped), or clear it. */
+  private async pad(side: 'a' | 'b', slot: number): Promise<void> {
+    const sha = this.deckSha(side), stored = sha ? this.options.store?.get(sha)?.slots.some(s => s.slot === slot) ?? false : false;
+    const mode = this.cueMode.value as CueMode;
+    if (mode === 'clear') await this.options.send({kind: 'cue-clear', side, slot});
+    else if (mode === 'set' || !stored) await this.options.send({kind: 'cue-set', side, slot, snap: this.cueSnap.value as 'beat' | 'bar' | 'none'});
+    else await this.options.send({kind: 'cue-trigger', side, slot, quantize: this.quantize.value as QuantizeUnit});
+  }
+  /** A loop / roll button engages it, or releases it when that same loop or roll is the active one. */
+  private async toggleLoop(side: 'a' | 'b', action: PerformAction & {kind: 'loop' | 'roll'}): Promise<void> {
+    const audible = this.options.player()?.snapshot().performance.audible.find(d => d.side === side);
+    const loop = audible?.loop;
+    const same = loop && loop.kind === action.kind && (action.kind === 'loop' ? loop.beats === action.beats : Math.abs(loop.beats - 1 / action.division) < 1e-12);
+    await this.options.send(same ? {kind: 'release', side} : action);
   }
 
   private async nudge(side: 'a' | 'b', steps: -1 | 1): Promise<void> {
@@ -99,6 +173,7 @@ export class PerformControls {
   /** Hands stored nudges and measured dossier grids of the decks' songs to the player once per song. */
   private feed(player: SmallPlayer): void {
     if (player !== this.playerSeen) { this.playerSeen = player; this.loadedOffsets.clear(); this.askedDossiers.clear(); }
+    if (player.hotCueStore !== this.options.store) player.setHotCueStore(this.options.store);
     const decks = player.deckSnapshot();
     for (const side of ['a', 'b'] as const) {
       const id = decks?.[side].assetId;
@@ -127,6 +202,30 @@ export class PerformControls {
       row.back.disabled = !ready; row.forward.disabled = !ready;
       row.cancel.disabled = !prepared;
       row.earlier.disabled = !audible; row.later.disabled = !audible;
+      const sha = audible ? this.deckSha(side) : null, slots = sha ? this.options.store?.get(sha)?.slots ?? [] : [];
+      row.pads.forEach((pad, slot) => {
+        const cue = slots.find(c => c.slot === slot);
+        pad.disabled = !audible || !this.options.store;
+        pad.classList.toggle('cue-set', !!cue);
+        pad.title = cue && snap ? `Cue ${slot + 1} at ${(cue.frame / (player!.setSongs().find(a => a.id === audible!.assetId)?.file.sample_rate ?? snap.sampleRate)).toFixed(2)} s (${cue.snap})` : `Cue ${slot + 1} empty`;
+      });
+      const loop = audible?.loop ?? null, preparedLoop = prepared && (prepared.kind === 'loop' || prepared.kind === 'roll') ? prepared : null;
+      const engagedOrPrepared = loop ?? preparedLoop;
+      PERFORM_LOOP_BEATS.forEach((beats, i) => {
+        const on = engagedOrPrepared?.kind === 'loop' && engagedOrPrepared.beats === beats;
+        row.loops[i]!.setAttribute('aria-pressed', String(on)); row.loops[i]!.disabled = !audible || (!on && (!ready || !!loop));
+      });
+      PERFORM_ROLL_DIVISIONS.forEach((division, i) => {
+        const on = !!engagedOrPrepared && engagedOrPrepared.kind === 'roll' && Math.abs(engagedOrPrepared.beats - 1 / division) < 1e-12;
+        row.rolls[i]!.setAttribute('aria-pressed', String(on)); row.rolls[i]!.disabled = !audible || (!on && (!ready || !!loop));
+      });
+      row.release.disabled = !engagedOrPrepared;
+      row.liveBack.disabled = !ready; row.liveAhead.disabled = !ready; row.liveReset.disabled = !ready || !audible?.liveNudgeMs;
+      const sec = (frames: number): string => snap ? (frames / snap.sampleRate).toFixed(2) + ' s' : '';
+      put(row.loopReadout, loop && snap ? `${loop.kind === 'roll' ? 'Roll' : 'Loop'} ${loop.kind === 'roll' ? `1/${Math.round(1 / loop.beats)}` : beatsText(loop.beats)} beat playing at ${sec(loop.audibleNative)}` +
+        ` · shadow ${sec(loop.shadowNative)} (where the song would be) · ${loop.released ? 'released, exits' : 'auto-exits'} in ${Math.max(0, (loop.exitFrame - snap.currentFrame) / snap.sampleRate).toFixed(2)} s` +
+        ` · live nudge ${audible!.liveNudgeMs > 0 ? '+' : ''}${audible!.liveNudgeMs.toFixed(1)} ms`
+        : audible ? `No loop. Live nudge ${audible.liveNudgeMs > 0 ? '+' : ''}${audible.liveNudgeMs.toFixed(1)} ms (memory only, never saved).` : '');
       put(row.audible, audible ? `Audible: bar ${audible.beat.bar + 1}, beat ${audible.beat.beat + 1} · ${audible.gridLabel}` +
         ` · grid nudge ${audible.gridOffsetMs > 0 ? '+' : ''}${audible.gridOffsetMs.toFixed(1)} ms` +
         (audible.notReady ? ` · jump unavailable: ${audible.notReady}` : '') : 'Audible: nothing playing on this deck.');
