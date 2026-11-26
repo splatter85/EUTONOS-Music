@@ -217,6 +217,7 @@ function runPhoneCommand(command: PhoneCommand): string {
     case 'rate': return 'ignored: rating needs the Studio set page (studio.html?pack=set)';
     case 'auto': return 'ignored: Auto needs the Studio set page (studio.html?pack=set)';
     case 'set-next': return 'ignored: choosing the next song needs the Studio set page (studio.html?pack=set)';
+    case 'fx-off': return 'ignored: FX off needs the Studio set page (studio.html?pack=set)';
     case 'hold': {
       const held = dj?.snapshot().control.requested.hold ?? false;
       if (command.enabled !== undefined && command.enabled === held) return `Hold already ${held ? 'on' : 'off'}`;

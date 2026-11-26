@@ -15,6 +15,7 @@ import type {MixPreparationRuntime} from '../src/mix-transition.js';
 import {SmallPlayer, type PerformResult} from '../src/player.js';
 import {renderFiniteLoop, renderTimePitch} from '../src/time-pitch.js';
 import type {LimiterLoad, LimiterLoader} from '../web/fx-rack.js';
+import {DEFAULT_INTENT_POLICY, IntentGate} from '../web/perform-intents.js';
 import {ContextDouble, NodeDouble, ParameterDouble} from './audio-double.js';
 import {buildSyntheticSet, decodePcm16, SYNTHETIC_SET} from './helpers/synthetic-set.js';
 
@@ -156,10 +157,12 @@ test('perform parsing: the rack kinds are additive, strictly keyed, and fx-off/f
   }
 });
 
-test('the phone allowlist and relay carry no rack command', async () => {
+test('the phone allowlist carries only fx-off (increment 4) and the relay carries no rack command', async () => {
   for (const file of ['web/phone-protocol.ts', 'scripts/phone-relay.ts']) {
     const text = await readFile(join(process.cwd(), file), 'utf8');
-    for (const kind of ['echo-throw', 'reverb-throw', 'riser', 'impact', 'fx-off', 'fx-on']) assert.ok(!text.includes(`'${kind}'`), `${file} ${kind}`);
+    for (const kind of ['echo-throw', 'reverb-throw', 'riser', 'impact', 'fx-on']) assert.ok(!text.includes(`'${kind}'`), `${file} ${kind}`);
+    // S22 increment 4: the one phone performance command is fx-off, in the protocol allowlist only.
+    assert.equal(text.includes(`'fx-off'`), file === 'web/phone-protocol.ts', `${file} fx-off`);
   }
 });
 
@@ -349,5 +352,95 @@ test('a deck with no song refuses an effect as invalid', async () => {
     await new Promise(resolve => setTimeout(resolve, 0));
     refused(player.perform(echo('a')), 'invalid');
     await player.dispose();
+  } finally { await set.cleanup(); }
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// S22 increment 4: withdrawing a DJ effect before it is heard, and the DJ-side engine intent entry (nothing automatic).
+// ---------------------------------------------------------------------------------------------------------------------
+
+test('increment 4: a DJ effect can be withdrawn before it starts; nothing is left scheduled and the slot is free again', async () => {
+  const {set, context, player} = await oneDeck();
+  try {
+    const sourcesBefore = context.sources.length;
+    const fx = prepared(player.engineEffect({kind: 'impact', side: 'a', quantize: 'bar'}));
+    assert.equal(fx.owner, 'dj');
+    const shot = context.sources[sourcesBefore] as unknown as {starts: {when: number}[]; stops: number[]};
+    assert.ok(shot && shot.starts.length === 1, 'the impact one-shot was scheduled');
+    const done = player.cancelEngineEffect('impact');
+    assert.equal(done.status, 'cancelled', done.reason);
+    // Stopped before its start time: it never plays.
+    assert.equal(shot.stops.length, 1);
+    assert.ok(shot.stops[0]! <= shot.starts[0]!.when);
+    const rack = player.snapshot().performance.rack!;
+    assert.deepEqual([rack.prepared.length, rack.audible.length], [0, 0]);
+    assert.equal(rack.busyUntil.impact, undefined, 'the bus is free again');
+    // A second withdrawal has nothing to withdraw.
+    refused(player.cancelEngineEffect('impact'), 'invalid');
+    // Echo: the send and wet lanes return to what they were (nothing), the slot can be used again at once.
+    const echoFx = prepared(player.engineEffect(echo('a') as never));
+    assert.equal(player.cancelEngineEffect('echo').status, 'cancelled');
+    assert.equal(player.snapshot().performance.rack!.busyUntil.echo, undefined);
+    prepared(player.engineEffect(echo('a') as never));
+    // Once the effect has started it plays out (refused).
+    const later = player.snapshot().performance.rack!.prepared.find(m => m.slot === 'echo')!;
+    assert.ok(later.atFrame >= echoFx.atFrame);
+    context.to(later.atFrame + 1);
+    refused(player.cancelEngineEffect('echo'), 'invalid');
+    await player.dispose();
+  } finally { await set.cleanup(); }
+});
+
+test('increment 4: the DJ cannot withdraw a manual effect, and a manual lease refuses the DJ intent before execution', async () => {
+  const {set, player, loaded} = await oneDeck();
+  try {
+    prepared(player.perform(echo('a')));
+    refused(player.cancelEngineEffect('echo'), 'manual-owned');
+    assert.equal(player.snapshot().performance.rack!.prepared.length, 1, 'the manual throw stays prepared');
+    const dj = new DeterministicDj(player, loaded, 'explore', {handoff: 'mix'});
+    const gate = new IntentGate({...DEFAULT_INTENT_POLICY, enabled: true}, 7);
+    let executed = 0;
+    const context = dj.intentContext();
+    assert.equal(context.owners.echo, 'you');
+    const entry = gate.request({kind: 'sweeten-echo', side: 'a'}, {...context, grids: {a: 'analysis', b: null}}, () => { executed++; return {status: 'prepared', reason: ''}; });
+    assert.equal(entry.outcome, 'refused');
+    assert.equal(entry.reason, 'manual-owned');
+    assert.equal(executed, 0);
+    await dj.dispose();
+  } finally { await set.cleanup(); }
+});
+
+test('increment 4: the DJ intent entry respects Hold and the master switch, refuses a requested grid, and executes as the DJ owner', async () => {
+  const {set, player, loaded, context: audio} = await oneDeck();
+  try {
+    const dj = new DeterministicDj(player, loaded, 'explore', {handoff: 'mix'});
+    const rev = () => dj.snapshot().control.revision;
+    // Default policy: master switch off.
+    const off = dj.engineIntent(new IntentGate(), {kind: 'impact-on-downbeat', side: 'a'});
+    assert.equal(off.reason, 'disabled');
+    const gate = new IntentGate({...DEFAULT_INTENT_POLICY, enabled: true}, 11);
+    const grid = dj.intentContext().grids.a;
+    assert.ok(grid, 'deck A is playing');
+    const direct = dj.engineIntent(gate, {kind: 'impact-on-downbeat', side: 'a'});
+    if (grid === 'requested') assert.equal(direct.reason, 'no-measured-grid', direct.detail);
+    // The real entry with a measured grid in the context executes through engineEffect as the DJ owner.
+    const measured = gate.request({kind: 'impact-on-downbeat', side: 'a'}, {...dj.intentContext(), grids: {a: 'analysis', b: null}},
+      action => player.engineEffect(action));
+    assert.equal(measured.outcome, 'prepared', measured.detail);
+    assert.equal(player.snapshot().performance.rack!.prepared[0]!.owner, 'dj');
+    assert.deepEqual(measured.action, {kind: 'impact', side: 'a', quantize: 'bar'});
+    // Withdraw it through the DJ before it is heard.
+    const cancelled = dj.cancelEngineIntent(gate, measured.id);
+    assert.equal(cancelled.outcome, 'cancelled', cancelled.detail);
+    assert.equal(player.snapshot().performance.rack!.prepared.length, 0);
+    // Hold suppresses every intent, whatever the policy.
+    const held = await dj.request(req({type: 'hold', enabled: true}, rev()));
+    assert.equal(held.receipt.status, 'accepted');
+    const blocked = dj.engineIntent(gate, {kind: 'sweeten-reverb', side: 'a'});
+    assert.equal(blocked.reason, 'held');
+    // Nothing was scheduled by the intent machinery on its own: advancing time adds no effect.
+    audio.advance(5); dj.snapshot();
+    assert.equal(player.snapshot().performance.rack!.prepared.length + player.snapshot().performance.rack!.audible.length, 0);
+    await dj.dispose();
   } finally { await set.cleanup(); }
 });

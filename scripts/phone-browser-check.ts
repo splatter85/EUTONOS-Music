@@ -239,6 +239,17 @@ try {
   (djStatus.transitionLast as Record<string, unknown>).rated = 'love';
   (djStatus.transitionLast as Record<string, unknown>).ratedSaved = true;
   await waitText(mock, '#rate-status', /Saved on the PC/i, 15_000);
+  // S22 increment 4: the FX off button is hidden until the DJ page reports it, sends only {command:'fx-off'}, and once FX are
+  // off it shows that state disabled (FX on stays on the PC). The performance line is shown read-only.
+  assert.equal(await mock.locator('#fx-off').isVisible(), false, 'no FX button without the DJ page reporting it');
+  Object.assign(djStatus, {performance: 'Limiter on (-1 dBTP) · FX on · Active: A loop 2 beats · Prepared: echo B', fxOff: false, canFxOff: true});
+  await waitText(mock, '#performance', /Active: A loop 2 beats/, 15_000);
+  await mock.locator('#fx-off').click();
+  await until(() => posted.some(body => JSON.stringify(body) === '{"command":"fx-off"}'), 'fx-off posted');
+  Object.assign(djStatus, {performance: 'Limiter on (-1 dBTP) · FX OFF · No loop or roll · Nothing prepared', fxOff: true, canFxOff: false});
+  await waitText(mock, '#fx-off', /^FX: off \(turn on at the PC\)$/, 15_000);
+  assert.equal(await mock.locator('#fx-off').isDisabled(), true);
+  assert.ok(posted.every(body => !JSON.stringify(body).includes('fx-on')), 'the phone never sends FX on');
   assert.ok(await mock.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), 'mock phone layout overflows');
   await mock.screenshot({path: fileURLToPath(new URL('phone-simple.png', output)), fullPage: true});
   await mock.close();
